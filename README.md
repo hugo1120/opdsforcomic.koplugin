@@ -36,7 +36,7 @@ Kobo 墨水屏实机，点图看原图 · on a Kobo, tap an image for the full s
 
 ### 功能
 
-从 OPDS 服务器（Suwayomi、Komga）直接看漫画，不用先下载到本地。派生自 KOReader 内置的 `opds.koplugin`，两者可同时启用。
+从 OPDS 服务器（Suwayomi、Komga、MangaAlpha）直接看漫画，不用先下载到本地。派生自 KOReader 内置的 `opds.koplugin`，两者可同时启用。
 
 - **页面预取与缓存**：提前抓取后续页；压缩数据内存缓存目标 8 MiB（至少保留两页），解码后的整页、半页缓存单张最多 8 MiB、合计最多 16 MiB；可选磁盘缓存默认关闭，上限 64 MiB。缓存预算不代表进程内存峰值。
 - **超大图低内存解码**：黑白屏（如 512 MB 的 Kobo）上超过约 800 万像素的 PNG/JPEG 走低内存路线——PNG 直接解成灰度再原生缩小，JPEG 在解码时缩小，保留约 800 万像素的灰度阅读副本。适屏阅读清晰度保持正常，高倍率放大的细节会少于原图；彩色屏与普通尺寸图片不变。
@@ -77,8 +77,9 @@ Kobo 墨水屏实机，点图看原图 · on a Kobo, tap an image for the full s
 |---|---|
 | **Suwayomi** | `http://主机:4567/api/opds/v1.2` |
 | **Komga** | `http://主机:25600/opds/v1.2/catalog` |
+| **MangaAlpha** | `http://主机:25600/api/opds/v1.2` |
 
-- 结尾不能少写：Suwayomi 的 `/api/opds/v1.2`、Komga 的 `/opds/v1.2/catalog`，缺一段就 404。
+- 结尾不能少写：Suwayomi 与 MangaAlpha 的 `/api/opds/v1.2`、Komga 的 `/opds/v1.2/catalog`，缺一段就 404。
 - **Komga 用 v1.2，不要用 v2**：v2 下 KOReader 不支持页流，预取和逐页加载会退化成整本下载。
 - 用户名密码：Komga 填你的 Komga 账号；Suwayomi 开了登录保护（`AUTH_MODE=basic_auth`）才需要填。
 
@@ -92,14 +93,16 @@ Kobo 墨水屏实机，点图看原图 · on a Kobo, tap an image for the full s
 
 ### 服务端
 
-本插件是客户端，需要你自己有一个 OPDS 服务器。以下两个都经过实机验证：
+本插件是客户端，需要你自己有一个 OPDS 服务器。以下三个都经过实机验证：
 
 - **Suwayomi**（[github.com/Suwayomi/Suwayomi-Server](https://github.com/Suwayomi/Suwayomi-Server)）：桌面漫画服务器（Tachiyomi/Mihon 的重写），内置扩展商店，适合追连载。
 - **Komga**（[komga.org](https://komga.org)）：媒体服务器，扫描你已有的漫画文件，元数据与阅读进度管理更细。
+- **MangaAlpha**（[github.com/xJogger/MangaAlpha](https://github.com/xJogger/MangaAlpha)）：Komga 兼容的漫画书库服务端，纯 Go 单文件，把 115 网盘、本地/SMB 目录与多账号 WebDAV 汇入同一个书库；地址填 `http://主机:25600/api/opds/v1.2`。
 
 ### 友情链接
 
 - 🐧 [**LinuxDO**](https://linux.do) — 技术爱好者社区
+- 📚 [**MangaAlpha**](https://github.com/xJogger/MangaAlpha) — Komga 兼容的漫画书库服务端，纯 Go 单文件，直连 115 网盘 / WebDAV / 本地目录；内置本插件的 OPDS 入口，装上就能逐章读
 
 ### 许可
 
@@ -115,7 +118,7 @@ See the [0.1.6 Release](https://github.com/hugo1120/opdsforcomic.koplugin/releas
 
 ### Features
 
-Read comics straight from an OPDS server (Suwayomi, Komga) without downloading them first. A fork of KOReader's bundled `opds.koplugin`; both can be enabled at once.
+Read comics straight from an OPDS server (Suwayomi, Komga, MangaAlpha) without downloading them first. A fork of KOReader's bundled `opds.koplugin`; both can be enabled at once.
 
 - **Page prefetching and caching**: compressed data targets an 8 MiB RAM budget, keeping at least two pages; decoded whole pages and halves retain up to 8 MiB each and 16 MiB in total. An optional disk cache is off by default and capped at 64 MiB. These budgets do not cap peak process memory.
 - **Low-memory decoding for oversized images**: on a monochrome screen (a 512 MB Kobo, say), PNG/JPEG above roughly 8 megapixels take a low-memory path — PNG decodes straight to grayscale and is then scaled natively, JPEG is scaled while decoding, keeping a ~8-megapixel grayscale reading copy. Fit-to-screen sharpness is unchanged; zooming in shows less detail than the original. Colour screens and ordinary sizes are unaffected.
@@ -156,8 +159,9 @@ Nothing to configure on the plugin side: install the remote app and put both on 
 |---|---|
 | **Suwayomi** | `http://host:4567/api/opds/v1.2` |
 | **Komga** | `http://host:25600/opds/v1.2/catalog` |
+| **MangaAlpha** | `http://host:25600/api/opds/v1.2` |
 
-- Keep the full path — Suwayomi's `/api/opds/v1.2` and Komga's `/opds/v1.2/catalog` return 404 if shortened.
+- Keep the full path — Suwayomi's and MangaAlpha's `/api/opds/v1.2`, Komga's `/opds/v1.2/catalog` return 404 if shortened.
 - **On Komga use v1.2, not v2**: KOReader does not support page streaming over v2, which breaks prefetching and per-page loading.
 - Credentials: Komga wants your Komga account; Suwayomi only when login protection is on (`AUTH_MODE=basic_auth`).
 
@@ -171,14 +175,16 @@ Nothing to configure on the plugin side: install the remote app and put both on 
 
 ### Server side
 
-This plugin is the client; you need an OPDS server of your own. Both below are tested:
+This plugin is the client; you need an OPDS server of your own. All three below are tested:
 
 - **Suwayomi** ([github.com/Suwayomi/Suwayomi-Server](https://github.com/Suwayomi/Suwayomi-Server)): desktop manga server (a rewrite of Tachiyomi/Mihon) with a built-in extension store, for following ongoing series.
 - **Komga** ([komga.org](https://komga.org)): a media server for comics you already have, with finer metadata and progress control.
+- **MangaAlpha** ([github.com/xJogger/MangaAlpha](https://github.com/xJogger/MangaAlpha)): a Komga-compatible library server, a single pure-Go binary that folds 115 cloud drive, local/SMB folders and multi-account WebDAV into one library; use `http://host:25600/api/opds/v1.2`.
 
 ### Friend links
 
 - 🐧 [**LinuxDO**](https://linux.do) — A community for tech enthusiasts
+- 📚 [**MangaAlpha**](https://github.com/xJogger/MangaAlpha) — A Komga-compatible library server, one pure-Go binary over 115 cloud drive / WebDAV / local folders, with a built-in OPDS endpoint for this plugin
 
 ### License
 
