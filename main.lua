@@ -101,6 +101,7 @@ function OPDS:registerShortcutProvider()
         -- The presence of `order` is the whole signal that this is auxiliary;
         -- its value only orders the "Open with" list.
         order = 30,
+        enabled_func = function() return false end,
         disable_file = true,
         disable_type = false,
     }, 100)

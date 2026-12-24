@@ -342,12 +342,17 @@ end
 -- NOTE: ffi/util's getTimestamp() returns *seconds* (secs + usecs/1e6), not
 -- milliseconds. Keep the timestamps in that unit and convert only the delta,
 -- so the arithmetic stays in double precision.
+local ok_time, monotonic_time = pcall(require, "ui/time")
 local function now()
+    if ok_time and monotonic_time and monotonic_time.now and monotonic_time.to_s then
+        local v = monotonic_time.now()
+        if type(v) == "number" then return monotonic_time.to_s(v) end
+    end
     return ffiUtil.getTimestamp()
 end
 
 local function elapsedMs(started)
-    return math.floor((ffiUtil.getTimestamp() - started) * 1000)
+    return math.floor((now() - started) * 1000)
 end
 
 --- djb2, kept in double range so it stays exact. Filenames only need to be
@@ -826,7 +831,8 @@ local function renderSlot(data, index, half, rotated, crop_cache, half_crop_cach
     -- unknown, and on the fused form the one clip is reported as cut with crop
     -- at zero. The log says which form it was.
     local started = now()
-    local bb, failure, detail = require("opdsforcomic_image").decode(data, log)
+    local want_split = splitOn() and not rotated and half ~= nil
+    local bb, failure, detail = require("opdsforcomic_image").decode(data, log, want_split)
     if not bb then
         log("page %d: decode failed (%d bytes, %s): %s", index, #data,
             tostring(failure), tostring(detail))
@@ -1006,7 +1012,8 @@ local function pseFindModule(name)
 end
 
 local function pseFzVersion()
-    local f = io.open(pseFindModule("ffi.mupdf"), "r")
+    local path = pseFindModule("ffi.mupdf")
+    local f = path and io.open(path, "r")
     if not f then return nil end
     local src = f:read("*a")
     f:close()
@@ -1016,6 +1023,7 @@ end
 local function pseGammaContext()
     if pse_ctx then return pse_ctx end
     if not pse_cdef_ok then
+        pcall(require, "ffi/mupdf_h")
         pse_cdef_ok = pcall(pse_ffi.cdef, [[
             fz_context *fz_new_context_imp(const fz_alloc_context *, const fz_locks_context *, size_t, const char *);
             void fz_drop_context(fz_context *);
@@ -1246,44 +1254,47 @@ function OPDSPSE:getLastPage(remote_url, username, password)
     if auth_code == 200 then
         -- if http request for bearer token was successful, pull bearer token from response and
         -- attempt to pull progress for chapterId in remote_url
-        local bearer_token = auth_data[1]:match("\"token\":\"(.+)\",\"refresh")
+        local auth_body = table.concat(auth_data)
+        local bearer_token = auth_body:match("\"token\":\"(.+)\",\"refresh")
 
-        -- Do HTTP GET request for chapter progress
-        local progress_parsed = url.parse(progress_url)
-        local progress_data = {}
-        local progress_code, progress_headers, progress_status
-        if progress_parsed.scheme == "http" or progress_parsed.scheme == "https" then
-            socketutil:set_timeout(socketutil.FILE_BLOCK_TIMEOUT, socketutil.FILE_TOTAL_TIMEOUT)
-            progress_code, progress_headers, progress_status = socket.skip(1, http.request {
-                url         = progress_url,
-                headers     = {
-                    ["Accept-Encoding"] = "identity",
-                    ["Authorization"] = "Bearer "..bearer_token,
-                },
-                sink        = socketutil.table_sink(progress_data),
-                user        = username,
-                password    = password,
-            })
-            socketutil:reset_timeout()
-        else
-            UIManager:show(InfoMessage:new {
-                text = T(_("Invalid protocol:\n%1"), progress_parsed.scheme),
-            })
-        end
+        if bearer_token then
+            -- Do HTTP GET request for chapter progress
+            local progress_parsed = url.parse(progress_url)
+            local progress_data = {}
+            local progress_code, progress_headers, progress_status
+            if progress_parsed.scheme == "http" or progress_parsed.scheme == "https" then
+                socketutil:set_timeout(socketutil.FILE_BLOCK_TIMEOUT, socketutil.FILE_TOTAL_TIMEOUT)
+                progress_code, progress_headers, progress_status = socket.skip(1, http.request {
+                    url         = progress_url,
+                    headers     = {
+                        ["Accept-Encoding"] = "identity",
+                        ["Authorization"] = "Bearer "..bearer_token,
+                    },
+                    sink        = socketutil.table_sink(progress_data),
+                    user        = username,
+                    password    = password,
+                })
+                socketutil:reset_timeout()
+            else
+                UIManager:show(InfoMessage:new {
+                    text = T(_("Invalid protocol:\n%1"), progress_parsed.scheme),
+                })
+            end
 
-        if progress_code == 200 then
-            -- if HTTP GET was successful, pull page number from response.
-            -- tonumber, and a digits-only capture: the old .+ could run well
-            -- past the field, and a 200 whose body does not carry it at all
-            -- left last_page at nil -- which the caller then adds 1 to, an
-            -- arithmetic error that would take the whole chapter down over a
-            -- progress lookup that is only a convenience.
-            local body = progress_data[1]
-            local captured = body and body:match("\"pageNum\":(%-?%d+),\"seriesId")
-            last_page = tonumber(captured) or 0
-        else
-            logger.dbg("OPDSPSE:getLastPage: Progress Request failed:", progress_status or progress_code)
-            logger.dbg("OPDSPSE:getLastPage: Progress Response headers:", progress_headers)
+            if progress_code == 200 then
+                -- if HTTP GET was successful, pull page number from response.
+                -- tonumber, and a digits-only capture: the old .+ could run well
+                -- past the field, and a 200 whose body does not carry it at all
+                -- left last_page at nil -- which the caller then adds 1 to, an
+                -- arithmetic error that would take the whole chapter down over a
+                -- progress lookup that is only a convenience.
+                local body = table.concat(progress_data)
+                local captured = body:match("\"pageNum\":(%-?%d+),\"seriesId")
+                last_page = tonumber(captured) or 0
+            else
+                logger.dbg("OPDSPSE:getLastPage: Progress Request failed:", progress_status or progress_code)
+                logger.dbg("OPDSPSE:getLastPage: Progress Response headers:", progress_headers)
+            end
         end
     else
         logger.dbg("OPDSPSE:getLastPage: Authentication Request failed:", auth_status or auth_code)
@@ -1366,7 +1377,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     -- breaker's own line ("N failures in 60 s") is the other place a
     -- log says which of the two it came from. The label stays "perf-fixes" so
     -- the tooling that slices on it keeps working.
-    log("opening stream: %d pages [perf-fixes 0.1.7-dev.8]", count)
+    log("opening stream: %d pages [perf-fixes 0.1.7]", count)
 
     -- Raw image bytes, keyed by 0-based page index (ImageViewer page numbers
     -- are 1-based, so index == key - 1, as elsewhere in this file).
@@ -1380,6 +1391,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     local stash_clock = 0
     local displayed_source
     local pending_slot
+    local last_load_failed = false
 
     local cache = {}
     local cache_bytes = 0
@@ -1763,14 +1775,15 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     --- backwards second, so evicting oldest-first would drop exactly the pages
     --- the reader is about to need and keep the ones already behind them.
     --- MIN_PAGES keeps the cache usable even if one page exceeds the byte cap.
-    local function cacheEvict(current, direction)
+    local function cacheEvict(current, direction, min_pages)
         -- ImageViewer loads the new buffer before updating its current slot.
         -- Foreground loads supply the target; prefetch uses the displayed page.
         if current == nil then
             current = viewer and ((sourceOfSlot(viewer._images_list_cur or 1) or 1) - 1) or 0
         end
         direction = direction or prefetch_state.direction
-        while cache_bytes > MEM_CACHE_MAX_BYTES and cacheCount() > MEM_CACHE_MIN_PAGES do
+        min_pages = min_pages or MEM_CACHE_MIN_PAGES
+        while cache_bytes > MEM_CACHE_MAX_BYTES and cacheCount() > min_pages do
             -- Distances are measured in 0-based source pages, because that is
             -- what the keys are. The viewer, however, counts display slots --
             -- spreads under dual-page, halves of a sheet under the split -- so
@@ -1802,8 +1815,17 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                 cache_bytes = cache_bytes - #cache[old]
                 cache[old] = nil
             end
-        elseif index ~= current then
-            direction = index > current and 1 or -1
+        else
+            if #data > MEM_CACHE_MAX_BYTES then
+                if cache[index] then
+                    cache_bytes = cache_bytes - #cache[index]
+                    cache[index] = nil
+                end
+                return false
+            end
+            if index ~= current then
+                direction = index > current and 1 or -1
+            end
         end
         local previous = cache[index]
         if previous then
@@ -1811,7 +1833,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         end
         cache[index] = data
         cache_bytes = cache_bytes + #data
-        cacheEvict(is_prefetch and current or index, direction)
+        cacheEvict(is_prefetch and current or index, direction, is_prefetch and MEM_CACHE_MIN_PAGES or 1)
         return cache[index] ~= nil
     end
 
@@ -2057,7 +2079,15 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         --- kept entry is bounded by canStash (10 MiB) and the shared budget
         --- still trims everything else.
         local function reclaim(hard)
-            if hard then cancelLanes() end
+            if hard then
+                cancelLanes()
+                for k, v in pairs(cache) do
+                    if k ~= index then
+                        cache_bytes = cache_bytes - #v
+                        cache[k] = nil
+                    end
+                end
+            end
             -- One, not two: keeping two halves looked like it would save the
             -- back-turn, but replayed against the real stash rules it changes
             -- nothing. A sheet stashes two halves, so keep=1 leaves one before
@@ -2075,7 +2105,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
             if not hard then keep = 1 end
             dropStash(keep)
             collectgarbage("collect")
-            reclaimed = true
+            if hard then reclaimed = true end
             log("page %d: released decoded cache before allocation%s", index,
                 hard and "" or " (kept the newest)")
         end
@@ -2124,6 +2154,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     -- nothing about them has to know how many pages are shown at once -- or
     -- how many screens one page is shown across.
     setmetatable(page_table, {__index = function (_page_table, key)
+        last_load_failed = false
         if type(key) ~= "number" then
             return RenderImage:renderImageFile("resources/koreader.png", false)
         end
@@ -2140,6 +2171,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         local wanted = dualPageOn() and spreadPages(key, count) or { src }
 
         local function placeholder(label, failure)
+            last_load_failed = true
             -- Failures are deliberately not cached, so turning away and back
             -- retries instead of showing the placeholder forever. Tell the
             -- reader what happened, throttled so a run of failures is not a
@@ -2253,14 +2285,25 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         local Blitbuffer = require("ffi/blitbuffer")
         local composite
         local stitched, stitch_error = pcall(function()
-            composite = Blitbuffer.new(w1 + w2, math.max(h1, h2), bbs[1]:getType())
+            local t1, t2 = bbs[1]:getType(), bbs[2]:getType()
+            local out_type = (t1 ~= t2 and not require("device"):hasColorScreen()) and Blitbuffer.TYPE_BB8 or t1
+            composite = Blitbuffer.new(w1 + w2, math.max(h1, h2), out_type)
             if not composite then return end
+            composite:fill(Blitbuffer.COLOR_WHITE)
+            local function paste(src_bb, dx, w, h)
+                local t = src_bb:getType()
+                if t == Blitbuffer.TYPE_BBRGB32 or t == Blitbuffer.TYPE_BB8A then
+                    composite:pmulalphablitFrom(src_bb, dx, 0, 0, 0, w, h)
+                else
+                    composite:blitFrom(src_bb, dx, 0, 0, 0, w, h)
+                end
+            end
             if rtlReading() then
-                composite:blitFrom(bbs[2], 0, 0, 0, 0, w2, h2)
-                composite:blitFrom(bbs[1], w2, 0, 0, 0, w1, h1)
+                paste(bbs[2], 0, w2, h2)
+                paste(bbs[1], w2, w1, h1)
             else
-                composite:blitFrom(bbs[1], 0, 0, 0, 0, w1, h1)
-                composite:blitFrom(bbs[2], w1, 0, 0, 0, w2, h2)
+                paste(bbs[1], 0, w1, h1)
+                paste(bbs[2], w1, w2, h2)
             end
         end)
         -- The source buffers are dead weight once stitched. Freeing them here
@@ -2308,7 +2351,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         fullscreen = true,
         with_title_bar = false,
         image_disposable = false, -- instead set page_table image_disposable to true
-        images_list_nb = slotCount(),
+        images_list_nb = math.max(2, slotCount()),
         _new_image_wg = function(this)
             ImageViewer._new_image_wg(this)
             Perf.prepareWidget(this._image_wg, log, now)
@@ -2750,7 +2793,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                             G_reader_settings:flipNilOrFalse(INVERT_KEY)
                             Screen:setRotationMode(
                                 (Screen:getRotationMode() + INVERT_180) % 4)
-                            UIManager:setDirty(nil, "full")
+                            UIManager:setDirty("all", "full")
                             UIManager:setDirty(dialog, "ui")
                         end,
                     },
@@ -2964,12 +3007,11 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         log("%s: source %s -> %s, prepared in %d ms", reloading and "redraw" or "turn",
             tostring(previous), tostring(src), elapsedMs(turn_started))
         local index = src and (src - 1) or -1
-        if index >= 0 and cache[index] == nil and not retried[index]
+        if index >= 0 and last_load_failed and not retried[index]
             and not (prefetch_state.decode_failures and prefetch_state.decode_failures[index]) then
             retried[index] = true
             UIManager:scheduleIn(2.5, function()
-                if closed or viewer._images_list_cur ~= image_num then return end
-                if cache[index] ~= nil then return end
+                if closed or viewer._images_list_cur ~= image_num or not last_load_failed then return end
                 log("page %d: retrying after failure", index)
                 reloadCurrentPage("retry after failure")
             end)
@@ -3021,6 +3063,10 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         -- The stash holds a buffer, not a box, so it has to be let go by hand
         -- rather than dropped with the two tables above.
         dropStash()
+        if this._images_list_nb and this._images_list_nb <= 1 and this.progress_container then
+            this.progress_container:free()
+            this.progress_container = nil
+        end
         -- Queue after closing; the report itself runs off the UI thread.
         -- Not guarded on `closed`: this chapter still owns its final position.
         UIManager:scheduleIn(PROGRESS_REPORT_DELAY, function()
@@ -3274,7 +3320,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     -- report can tell a chapter that was read from one that was merely opened
     -- and closed -- and never moves the catalog's position backwards because of
     -- the latter. See reportProgress.
-    initial_source = currentSourcePage()
+    initial_source = displayed_source or currentSourcePage()
     -- The pair, not the conversion: the index as the catalog stored it and the
     -- source page the reader actually landed on. Logging both keeps the
     -- off-by-one auditable from the log alone -- `resume index 20` next to
@@ -3477,7 +3523,7 @@ function OPDSPSE:showChapterChooser(viewer, nav, forward, wide, total)
     --- real clean.
     local function dismiss()
         UIManager:close(dialog)
-        UIManager:setDirty(viewer, "ui")
+        UIManager:setDirty(viewer, "ui", dialog.movable and dialog.movable.dimen)
     end
 
     local function chapterRow(entry)

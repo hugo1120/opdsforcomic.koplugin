@@ -27,6 +27,20 @@ function Image.dimensions(data)
     if data:sub(1, 8) == "\137PNG\13\10\26\10" and data:sub(13, 16) == "IHDR" then
         return u32(17), u32(21)
     end
+    if data:sub(1, 4) == "RIFF" and data:sub(9, 12) == "WEBP" then
+        local chunk = data:sub(13, 16)
+        if chunk == "VP8X" and #data >= 30 then
+            local b1, b2, b3, b4, b5, b6 = data:byte(25, 30)
+            return b1 + b2 * 256 + b3 * 65536 + 1, b4 + b5 * 256 + b6 * 65536 + 1
+        elseif chunk == "VP8 " and #data >= 30
+            and data:byte(24) == 0x9D and data:byte(25) == 0x01 and data:byte(26) == 0x2A then
+            local b1, b2, b3, b4 = data:byte(27, 30)
+            return (b1 + b2 * 256) % 16384, (b3 + b4 * 256) % 16384
+        elseif chunk == "VP8L" and #data >= 25 and data:byte(21) == 0x2F then
+            local b0, b1, b2, b3 = data:byte(22, 25)
+            return b0 + (b1 % 64) * 256 + 1, math.floor(b1 / 64) + b2 * 4 + (b3 % 16) * 1024 + 1
+        end
+    end
     if data:byte(1) == 255 and data:byte(2) == 216 then
         local i = 3
         while i + 3 <= #data do
@@ -49,7 +63,15 @@ end
 
 function Image.isLarge(data)
     local w, h = Image.dimensions(data)
-    return w and h and w * h > 8 * 1024 * 1024 or false
+    if not w or not h then return false end
+    local scale = 1
+    if data:sub(1, 8) == "\137PNG\13\10\26\10" and data:sub(13, 16) == "IHDR" then
+        local color_type = data:byte(26)
+        if color_type == 4 or color_type == 6 then scale = 4 end
+    elseif data:sub(1, 4) == "RIFF" and data:sub(9, 12) == "WEBP" then
+        scale = 4
+    end
+    return w * h * scale > 8 * 1024 * 1024
 end
 
 local function getBackend()
@@ -95,7 +117,7 @@ function Image.decodeMupdf(data, log)
         local types = {BB.TYPE_BB8, BB.TYPE_BB8A, BB.TYPE_BBRGB24, BB.TYPE_BBRGB32}
         if not types[n] then error({kind = "decode", detail = "unsupported image components"}, 0) end
         local gray = n == 3 and not require("device"):hasColorScreen()
-        if api.settings.bgr and n >= 3 then
+        if api.settings.bgr and n >= 3 and not gray then
             local converted = M.mupdf_convert_pixmap(ctx, pixmap, M.fz_device_bgr(ctx), nil, nil,
                 M.fz_default_color_params, n == 4 and 1 or 0)
             if converted == nil then failed("BGR conversion") end
@@ -123,25 +145,59 @@ function Image.decodeMupdf(data, log)
     return output
 end
 
-function Image.decode(data, log)
+function Image.decode(data, log, is_split)
     local jpeg = data:byte(1) == 255 and data:byte(2) == 216
+    local webp = data:sub(1, 4) == "RIFF" and data:sub(9, 12) == "WEBP"
+    local mono = not require("device"):hasColorScreen()
     -- A permissive native JPEG parser may accept headers this small inspector
     -- cannot read. Unknown dimensions must never bypass the working budget.
-    if (Image.isLarge(data) or (jpeg and not Image.dimensions(data)))
-        and not require("device"):hasColorScreen() then
+    if (Image.isLarge(data) or (jpeg and not Image.dimensions(data))) and mono then
         local Lowmem = require("opdsforcomic_lowmem")
         if data:sub(1, 8) == "\137PNG\13\10\26\10" then
-            return Lowmem.decodePNG(data, log)
+            return Lowmem.decodePNG(data, log, is_split)
         elseif jpeg then
             return Lowmem.decodeJPEG(data, log)
         end
     end
+    if webp then
+        local w, h = Image.dimensions(data)
+        local chunk = data:sub(13, 16)
+        local has_alpha = (chunk == "VP8X" and #data >= 21 and math.floor(data:byte(21) / 16) % 2 == 1)
+            or (chunk == "VP8L" and #data >= 25 and math.floor(data:byte(25) / 16) % 2 == 1)
+        if mono and (not w or not h or w * h * (has_alpha and 8 or 5) > 64 * 1024 * 1024) then
+            return nil, "budget", "WebP decoded pixels exceed the 64 MiB working budget"
+        end
+        local decoder, output
+        local ok, err = pcall(function()
+            local WebP = require("ffi/webp")
+            local BB = require("ffi/blitbuffer")
+            decoder = WebP.fromData(data, #data)
+            local view = decoder:getFrameImage(1, true)
+            if mono and not has_alpha then
+                output = BB.new(view:getWidth(), view:getHeight(), BB.TYPE_BB8)
+                output:blitFrom(view, 0, 0, 0, 0, view:getWidth(), view:getHeight())
+            else
+                output = view:copy()
+            end
+        end)
+        if decoder then pcall(decoder.close, decoder) end
+        if not ok then
+            if output then output:free() end
+            local kind, detail = Image.errorKind(err)
+            return nil, kind == "memory" and kind or "decode", detail
+        end
+        return output
+    end
     local RenderImage = require("ui/renderimage")
     local header = data:sub(1, 4)
-    if data:byte(1) == 255 and data:byte(2) == 216 then
+    if jpeg then
         local ok, bb = pcall(RenderImage.renderJpegImageDataWithTurboJpeg, RenderImage, data, #data)
         if ok and bb then return bb end
         if not ok and Image.errorKind(bb) == "memory" then return nil, "memory", tostring(bb) end
+        if mono then
+            local low_bb, kind, detail = require("opdsforcomic_lowmem").decodeJPEG(data, log)
+            if low_bb or kind ~= "backend" then return low_bb, kind, detail end
+        end
     elseif header == "GIF8" or header == "RIFF" or header == "<svg" or header == "<?xm" then
         -- Call only the dedicated backend: the generic dispatcher would fall
         -- back to the shared MuPDF renderer and hide allocation failures.
@@ -152,8 +208,9 @@ function Image.decode(data, log)
         if ok and bb then return bb end
         if not ok then
             local kind, detail = Image.errorKind(bb)
-            if kind == "memory" then return nil, kind, detail end
+            return nil, kind, detail
         end
+        return nil, "decode", "image render failed"
     end
     return Image.decodeMupdf(data, log)
 end

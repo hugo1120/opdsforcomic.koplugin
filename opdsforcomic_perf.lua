@@ -148,7 +148,11 @@ function Perf.rawAdmission(cache, target, size, current, budget, direction)
             end
         end
     end
-    table.sort(candidates, function(a, b) return math.abs(a-current) > math.abs(b-current) end)
+    table.sort(candidates, function(a, b)
+        local da, db = math.abs(a - current), math.abs(b - current)
+        if da ~= db then return da > db end
+        return direction and (a - current) * direction < (b - current) * direction or false
+    end)
     local evict = {}
     for _, index in ipairs(candidates) do
         if total <= budget then break end

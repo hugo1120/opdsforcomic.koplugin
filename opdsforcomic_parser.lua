@@ -25,12 +25,12 @@ local function unescape(str)
         elseif n == "#" then  -- unescape unicode
             local codepoint
             -- Determine if the code point is written as a decimal or hexadecimal number
-            if string.sub(s, 1, 1) == "x" then
+            if string.sub(s, 1, 1):lower() == "x" then
                 codepoint = tonumber(string.sub(s, 2), 16)
             else
                 codepoint = tonumber(s)
             end
-            return util.unicodeCodepointToUtf8(codepoint)
+            return codepoint and util.unicodeCodepointToUtf8(codepoint) or orig
         else
             return orig
         end
@@ -54,20 +54,24 @@ function OPDSParser:createFlatXTable(xlex, curr_element)
                 -- if it does, if it's a table, add to it
                 -- if it doesn't, then add a table
                 local tab = self:createFlatXTable(xlex)
-                if txt == "entry" or txt == "link" or txt == "Url" then
-                    if curr_element[txt] == nil then
-                        curr_element[txt] = {}
+                if type(curr_element) == "table" then
+                    if txt == "entry" or txt == "link" or txt == "Url" then
+                        if curr_element[txt] == nil then
+                            curr_element[txt] = {}
+                        end
+                        table.insert(curr_element[txt], tab)
+                    else
+                        curr_element[txt] = tab
                     end
-                    table.insert(curr_element[txt], tab)
-                elseif type(curr_element) == "table" then
-                    curr_element[txt] = tab
                 end
             end
         elseif event == luxl.EVENT_ATTR_NAME then
             curr_attr_name = unescape(txt)
         elseif event == luxl.EVENT_ATTR_VAL then
-            curr_element[curr_attr_name] = unescape(txt)
-            attr_count = attr_count + 1
+            if type(curr_element) == "table" and curr_attr_name then
+                curr_element[curr_attr_name] = unescape(txt)
+                attr_count = attr_count + 1
+            end
             curr_attr_name = nil
         elseif event == luxl.EVENT_TEXT then
             curr_element = unescape(txt)
@@ -83,7 +87,7 @@ function OPDSParser:parse(text)
     -- luxl doesn't handle XML comments, so strip them
     text = text:gsub("<!%-%-.-%-%->", "")
     -- luxl is also particular about the syntax for self-closing, empty & orphaned tags...
-    text = text:gsub("<([%l:]+)/>", "<%1 />")
+    text = text:gsub("<([%w_:%-]+)/>", "<%1 />")
     -- We also need to handle the slash-less variants for br & hr...
     text = text:gsub("<([bh]r)>", "<%1 />")
     -- Some OPDS catalogs wrap text in a CDATA section, remove it as it causes parsing problems
@@ -99,7 +103,10 @@ function OPDSParser:parse(text)
     -- into an empty element first, otherwise the lazy ".-" in the rewrite below runs
     -- past it to the next entry's content tag and swallows everything in between.
     text = text:gsub("<content%s+[^<>]-/>", "<content />")
-    text = text:gsub('<content type=".-">', "<content>")
+    text = text:gsub("<content%s+([^<>]-)>", function(attrs)
+        if attrs:sub(-1) == "/" then return "<content />" end
+        return "<content>"
+    end)
     text = text:gsub("<content>(.-)</content>", function (s)
         return '<content type="text">' .. s:gsub("%p", {["<"] = "&lt;", [">"] = "&gt;", ['"'] = "&quot;", ["'"] = "&apos;"}) .. "</content>"
     end )

@@ -54,19 +54,20 @@ local png_api, jpeg_api
 local AREA_MAP_BELOW = 0.55
 Lowmem.AREA_MAP_BELOW = AREA_MAP_BELOW
 
-function Lowmem.targetSize(w, h, channels)
+function Lowmem.targetSize(w, h, channels, budget)
+    local limit = budget or Lowmem.OUTPUT_BYTES
     -- OUTPUT_BYTES is a *pixel* budget, counted in greyscale bytes. The ratio
     -- therefore ignores channels on purpose: an RGBA sheet costs 4x the memory
     -- but should keep the same pixel count. Dividing by channels here (as this
     -- did before) shrank an alpha PNG to a quarter of a grey page's pixels at
     -- the same budget, which is not what the budget is asking for.
-    local ratio = math.min(1, math.sqrt(Lowmem.OUTPUT_BYTES / (w * h)))
+    local ratio = math.min(1, math.sqrt(limit / (w * h)))
     local tw, th = math.max(1, math.floor(w * ratio)), math.max(1, math.floor(h * ratio))
     -- Clamping a very thin image's short side to one pixel can exceed the
     -- area budget; constrain its long side after that rounding.
-    if tw * th > Lowmem.OUTPUT_BYTES then
-        if tw < th then th = math.floor(Lowmem.OUTPUT_BYTES / tw)
-        else tw = math.floor(Lowmem.OUTPUT_BYTES / th) end
+    if tw * th > limit then
+        if tw < th then th = math.floor(limit / tw)
+        else tw = math.floor(limit / th) end
     end
     return tw, th
 end
@@ -131,7 +132,7 @@ local function pngBackend()
     return png_api
 end
 
-function Lowmem.decodePNG(data, log)
+function Lowmem.decodePNG(data, log, is_split)
     local loaded, api = pcall(pngBackend)
     if not loaded then return nil, "backend", tostring(api) end
     local ffi, P, L, BB = api.ffi, api.P, api.L, api.BB
@@ -153,7 +154,10 @@ function Lowmem.decodePNG(data, log)
         local alpha = require("bit").band(state.format, 1) ~= 0
         local channels = alpha and 4 or 1
         local stride = math.ceil(w * channels / 4) * 4
-        if w < 1 or h < 1 or stride * h > Lowmem.WORK_BYTES then
+        local spread_png = is_split and h > 0 and (w / h) >= 1.15 and (w / h) <= 2.1
+        local output_budget = spread_png and math.min(Lowmem.OUTPUT_BYTES * 2, 8 * 1024 * 1024) or Lowmem.OUTPUT_BYTES
+        local work_bytes = alpha and (stride * h + w * h + output_budget * 4) or (stride * h)
+        if w < 1 or h < 1 or work_bytes > Lowmem.WORK_BYTES then
             fail("budget", "PNG decoded pixels exceed the 64 MiB working budget")
         end
         source[0] = L.pixCreate(w, h, alpha and 32 or 8)
@@ -186,7 +190,7 @@ function Lowmem.decodePNG(data, log)
                 end
             end
         end
-        local tw, th = Lowmem.targetSize(w, h, channels)
+        local tw, th = Lowmem.targetSize(w, h, channels, output_budget)
         local sx, sy = tw / w, th / h
         local filter
         local function resize(pix, is_gray)
@@ -250,7 +254,7 @@ function Lowmem.decodePNG(data, log)
         end
         local tail_ms = math.floor((clock() - tail_started) * 1000)
         if log then log("lowmem: PNG %dx%d -> %dx%d, %d px of %d budget (inflate %d ms, prep %d ms, scale %d ms %s, tail %d ms, peak %d KB)%s",
-            w, h, tw, th, tw * th, Lowmem.OUTPUT_BYTES, inflate_ms, prep_ms, scale_ms,
+            w, h, tw, th, tw * th, output_budget, inflate_ms, prep_ms, scale_ms,
             tostring(filter or "?"), tail_ms,
             peakRssKb(), alpha and " (alpha retained)" or " (direct gray)") end
     end)

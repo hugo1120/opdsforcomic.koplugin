@@ -722,7 +722,7 @@ function OPDSBrowser:getItemFromPublication(entry, item_url)
                 image = url.absolute(item_url, link.href)
             end
         end
-        thumbnail = thumbnail or url.absolute(item_url, entry.images[1].href)
+        thumbnail = thumbnail or (entry.images[1] and url.absolute(item_url, entry.images[1].href))
         image = image or thumbnail
     end
 
@@ -924,7 +924,7 @@ function OPDSBrowser:genItemTableFromCatalog(catalog, item_url)
         if type(entry.title) == "string" then
             title = entry.title
         elseif type(entry.title) == "table" then
-            if type(entry.title.type) == "string" and entry.title.div ~= "" then
+            if type(entry.title.type) == "string" and type(entry.title.div) == "string" and entry.title.div ~= "" then
                 title = entry.title.div
             end
         end
@@ -1397,55 +1397,64 @@ function OPDSBrowser.isSuwayomiChapterEntry(item)
 end
 
 function OPDSBrowser:openSuwayomiChapter(item)
-    local ok, catalog = pcall(self.parseFeed, self, item.url)
-    if not ok or not catalog then
-        logger.info(string.format(
-            "Suwayomi chapter: metadata feed failed, falling back to %s", item.url))
-        self.catalog_title = item.text or self.catalog_title
-        self:updateCatalog(item.url)
-        return true
-    end
-    local menu_table = self:genItemTableFromCatalog(catalog, item.url)
-    local entry = menu_table and menu_table[1]
-    local acq = entry and entry.acquisitions and entry.acquisitions[1]
-    if acq and acq.count then
-        -- Where to resume. The metadata feed's stream link carries
-        -- pse:lastRead, which genItemTableFromCatalog() already turned into
-        -- acq.last_read; that is the authoritative source and the server emits
-        -- it *only* when there is progress ("Progress: 0" chapters carry
-        -- pse:lastReadDate but no pse:lastRead, so it is absent, not zero).
-        -- The History feed's "Progress: N of M" text is the fallback for a feed
-        -- whose stream link drops the attribute. It cannot serve as the primary
-        -- source because the chapter listing has no such text -- reading it
-        -- first would make a chapter-list tap always start at page one.
-        local source = "page one"
-        local last_page_read = acq.last_read
-        if last_page_read then
-            source = "pse:lastRead"
-        else
-            last_page_read = self.suwayomiProgressFromItem(item)
-            if last_page_read then source = "history summary" end
+    NetworkMgr:runWhenConnected(function()
+        local ok, catalog = pcall(self.parseFeed, self, item.url, true)
+        if not ok or not catalog then
+            logger.info(string.format(
+                "Suwayomi chapter: metadata feed failed, falling back to %s", item.url))
+            self.catalog_title = item.text or self.catalog_title
+            self:updateCatalog(item.url)
+            return
         end
-        -- "index", not "page": this is the catalog's zero-based value and
-        -- streamPages adds one before jumping (and reportProgress subtracts one
-        -- when writing it back). Labelling it a page invites reading
-        -- `resume=20` next to `reported page 21` as an off-by-one bug, which is
-        -- how this exact value was misread once already.
-        logger.info(string.format(
-            "Suwayomi chapter: streaming %d pages, resume index=%s (from %s)",
-            acq.count, tostring(last_page_read or 0), source))
-        -- Handed to the reader so it can offer the neighbouring chapters without
-        -- coming back here first. Passed as an argument rather than left on the
-        -- module: the reader is opened once per chapter and a value left behind
-        -- would outlive the chapter it describes. See suwayomiChapterNav.
-        local nav = self:suwayomiChapterNav(item)
-        OPDSPSE:streamPages(acq.href, acq.count, false,
-            self.root_catalog_username, self.root_catalog_password, last_page_read, nav)
-    else
-        -- Feed shape changed; show it as a subcatalog rather than failing.
-        self.catalog_title = item.text or self.catalog_title
-        self:updateCatalog(item.url)
-    end
+        local title, facets, search = self.catalog_title, self.facet_groups, self.search_url
+        local gen_ok, menu_table = pcall(self.genItemTableFromCatalog, self, catalog, item.url)
+        self.catalog_title, self.facet_groups, self.search_url = title, facets, search
+        local entry = gen_ok and menu_table and menu_table[1]
+        local acq
+        if entry and entry.acquisitions then
+            for _, candidate in ipairs(entry.acquisitions) do
+                if candidate.count then acq = candidate; break end
+            end
+        end
+        if acq and acq.count then
+            -- Where to resume. The metadata feed's stream link carries
+            -- pse:lastRead, which genItemTableFromCatalog() already turned into
+            -- acq.last_read; that is the authoritative source and the server emits
+            -- it *only* when there is progress ("Progress: 0" chapters carry
+            -- pse:lastReadDate but no pse:lastRead, so it is absent, not zero).
+            -- The History feed's "Progress: N of M" text is the fallback for a feed
+            -- whose stream link drops the attribute. It cannot serve as the primary
+            -- source because the chapter listing has no such text -- reading it
+            -- first would make a chapter-list tap always start at page one.
+            local source = "page one"
+            local last_page_read = acq.last_read
+            if last_page_read then
+                source = "pse:lastRead"
+            else
+                last_page_read = self.suwayomiProgressFromItem(item)
+                if last_page_read then source = "history summary" end
+            end
+            -- "index", not "page": this is the catalog's zero-based value and
+            -- streamPages adds one before jumping (and reportProgress subtracts one
+            -- when writing it back). Labelling it a page invites reading
+            -- `resume=20` next to `reported page 21` as an off-by-one bug, which is
+            -- how this exact value was misread once already.
+            logger.info(string.format(
+                "Suwayomi chapter: streaming %d pages, resume index=%s (from %s)",
+                acq.count, tostring(last_page_read or 0), source))
+            -- Handed to the reader so it can offer the neighbouring chapters without
+            -- coming back here first. Passed as an argument rather than left on the
+            -- module: the reader is opened once per chapter and a value left behind
+            -- would outlive the chapter it describes. See suwayomiChapterNav.
+            local nav = self:suwayomiChapterNav(item)
+            OPDSPSE:streamPages(acq.href, acq.count, false,
+                self.root_catalog_username, self.root_catalog_password, last_page_read, nav)
+        else
+            -- Feed shape changed; show it as a subcatalog rather than failing.
+            self.catalog_title = item.text or self.catalog_title
+            self:updateCatalog(item.url)
+        end
+    end)
     return true
 end
 
@@ -1517,12 +1526,17 @@ function OPDSBrowser:suwayomiChapterNav(item)
     -- open.
     local list_is_on_screen = on_screen and index ~= nil
 
-    local series_url, title = self_url, self.catalog_title
+    local query = item.url:match("/chapter/%d+/metadata(.*)$") or ""
+    local canonical_series_url = series_base .. "/chapters" .. query
+    local series_url = self_url
+    if not series_url or series_url:match("[?&]pageNumber=") or series_url:match("[?&]page=") then
+        series_url = canonical_series_url
+    end
+    local title = self.catalog_title
     if not list_is_on_screen then
         -- The query string is carried over: this chapter came from the same
         -- server with the same parameters, so ask for its series the same way.
-        local query = item.url:match("/chapter/%d+/metadata(.*)$") or ""
-        series_url = series_base .. "/chapters" .. query
+        series_url = canonical_series_url
         local fetched, at, feed_title = self:suwayomiSeriesChapters(item, series_url)
         if not fetched then return nil end
         chapters, index, title = fetched, at, feed_title

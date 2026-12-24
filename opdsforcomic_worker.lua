@@ -36,7 +36,7 @@ function Worker:cancel()
     local C = require("ffi").C
     UI:unschedule(job.poll)
     if job.fd then C.close(job.fd); job.fd = nil end
-    if not ffiutil.isSubProcessDone(job.pid) then
+    if not job.reaped and not ffiutil.isSubProcessDone(job.pid) then
         -- Kill the owned PID too: cancellation can precede the child's setpgid.
         C.kill(job.pid, 9)
         self:_reap(job)
@@ -180,7 +180,10 @@ function Worker:start(index, fetch, done)
             else break end
         end
         -- Do not wait for child exit before draining: a full pipe blocks writes.
-        if ffiutil.isSubProcessDone(job.pid) then
+        if not job.reaped and ffiutil.isSubProcessDone(job.pid) then
+            job.reaped = true
+        end
+        if job.reaped then
             local remaining = ffiutil.getNonBlockingReadSize(job.fd)
             if remaining == 0 then
                 if job.expected and job.bytes == job.expected then
