@@ -1,11 +1,11 @@
 # opdsforcomic.koplugin
 
-KOReader 的漫画 OPDS 客户端：在线看漫画，带页面预取、两级缓存、自动裁剪、双页与拆页。
-An OPDS client for KOReader: read comics from a server, with page prefetching, two-level caching, auto crop, two-page and split modes.
+KOReader 的漫画 OPDS 客户端：在线看漫画，带页面预取、两级缓存、自动裁剪、全方向旋转、双页与拆页，以及渠道/子目录快捷方式。
+An OPDS client for KOReader: read comics from a server, with page prefetching, two-level caching, auto crop, 4-way rotation, two-page/split modes, and per-catalog shortcuts.
 
-**语言 / Language:** [中文](#中文) · [English](#english)
+**语言 / Language:** [中文](#中文) · [English](#english) · **详细文档 / Wiki:** [GitHub Wiki](https://github.com/hugo1120/opdsforcomic.koplugin/wiki)
 
-**当前版本 / Current version: [0.1.7](https://github.com/hugo1120/opdsforcomic.koplugin/releases/tag/0.1.7)**（2026-12-24）
+**当前版本 / Current version: [0.1.8](https://github.com/hugo1120/opdsforcomic.koplugin/releases/tag/0.1.8)**（2026-12-24）
 
 ---
 
@@ -32,7 +32,7 @@ Kobo 墨水屏实机，点图看原图 · on a Kobo, tap an image for the full s
 
 ## 中文
 
-更新记录见 [0.1.7 Release](https://github.com/hugo1120/opdsforcomic.koplugin/releases/tag/0.1.7)。
+完整更新记录见 [0.1.8 Release](https://github.com/hugo1120/opdsforcomic.koplugin/releases/tag/0.1.8)，详细使用手册、手势速查、快捷方式规则与架构说明见 [GitHub Wiki](https://github.com/hugo1120/opdsforcomic.koplugin/wiki)。
 
 ### 功能
 
@@ -40,15 +40,17 @@ Kobo 墨水屏实机，点图看原图 · on a Kobo, tap an image for the full s
 
 - **页面预取与缓存**：双通道并行预取后续页；压缩数据内存缓存目标 12 MiB（至少保留两页），解码后的整页、半页缓存单张最多 10 MiB、合计最多 20 MiB；可选磁盘缓存默认关闭，上限 64 MiB。缓存预算不代表进程内存峰值。
 - **超大图低内存解码**：黑白屏（如 512 MB 的 Kobo）上超过约 800 万像素的 PNG/JPEG 走低内存路线——PNG 直接解成灰度并按设备屏幕面板尺寸（×1.15 余量）原生缩小，JPEG 在解码时缩小至约 800 万像素。适屏阅读清晰度保持正常，高倍率放大的细节会少于原图；彩色屏与普通尺寸图片不变。
-- **图标工具栏**：底部一排图标按钮（适屏 / 旋转 / 跳页 / 裁剪 / 明暗 / 关闭），和 KOReader 自带阅读器一样。
-- **明暗调节**：扫描发白或太暗时一键调整——0.5 ~ 0.9 提亮（步长 0.1）、**1.0 原样**、2 ~ 10 加深（步长 1.0）。JPEG / PNG / GIF / WebP / SVG 都支持。
-- **前光面板**：长按工具栏的「明暗」打开设备前光——亮度、暖光（设备支持时），带可调色温 LED 的机型还多一项色温配置。面板是 KOReader 自己的，各项按机型能力显示；没有前光的设备上这个长按不生效。
+- **全方向旋转与图标化显示面板**：长按工具栏「旋转」弹出纯图标显示面板，支持 **4 向全方向旋转**（左转 90° / 0° 正向 / 右转 90° / 180° 倒置）、单页 / 双页 / 拆页、从右到左 / 从左到右、封面单页与反转翻页，选中项以图标下方短黑条指示；横向左右 90° 互切复用当前画面不重解、不拆双页。
+- **手势与极简工具栏**：适屏状态支持左右滑动翻页，屏蔽屏幕中部下滑误关阅读器；底部单排图标工具栏显示简洁 `当前 / 总页`，长按「适屏」一键全刷清残影，长按「关闭」直返章节列表。
+- **明暗调节与前光面板**：扫描发白或太暗时一键调明暗——0.5 ~ 0.9 提亮（步长 0.1）、**1.0 原样**（带一键重置）、2 ~ 10 加深（步长 1.0），支持 JPEG / PNG / GIF / WebP / SVG。长按「明暗」打开设备自带前光面板（亮度、暖光等，无前光机型自动屏蔽）。
 - **自动去白边**（默认关）。
-- **三种显示方式**：单页 / 双页 / 拆页。拆页把横着的跨页扫描按中线切成两页分别看；转横屏自动开双页。
-- **文件夹快捷方式**：任意文件夹放一个 `.opdscomic` 空文件，点它直接进 OPDS。
-- **Suwayomi 章节直读**：点章节名直接进阅读器，省掉中间的元数据页和下载对话框——每章少两次点击。
-- **章节导航**：读到章末再往后翻，直接问你要不要开下一章，**章节名一并列出**；底部工具栏长按「跳页」看前后各 5 章。
-- **实体翻页键**：支持设备自身的翻页键；配合下面的遥控项目，还可以用手机遥控翻页、旋转和全刷。
+- **渠道与子目录快捷方式（一键创建）**：
+  - 任意目录放 `.opdscomic` 空文件可直达插件总列表；
+  - 根书库长按或任意子目录（如「阅读历史」/ `Keep Reading` / 某漫画）左上角菜单点书签图标，可直接在当前书架目录生成直达对应渠道/子目录的 `.opdscomic` 快捷方式；文件绝不保存明文密码，自动按书库名或含端口同源复用已存凭证。
+- **阅读后自动刷新进度与目录**：退出章节并等待后台进度上报完成后，自动异步刷新「阅读历史」等目录列表；书库目录右侧提供右对齐进度列（`5/20` / `✓`）。
+- **Suwayomi 章节直读与长按菜单**：点章节名直接进阅读器，省掉元数据页和下载弹窗；长按章节可直达所属系列章节表、从头阅读、选页阅读或查看详情。
+- **章节导航**：读到章末再往后翻直接提示续读下一章并显示章节名；工具栏长按「跳页」浏览前后各 5 章。
+- **实体翻页键与手机遥控**：支持设备实体翻页键；配合下方遥控项目可用手机遥控翻页、旋转和全刷。
 - **直接续读**：打开章节时优先加载记录的源页；拆页按源图保存进度，不保证恢复到同一半页。
 
 ### 配套：手机遥控翻页
@@ -63,8 +65,8 @@ Kobo 墨水屏实机，点图看原图 · on a Kobo, tap an image for the full s
 
 ### 安装
 
-1. 从 [0.1.7 Release](https://github.com/hugo1120/opdsforcomic.koplugin/releases/tag/0.1.7) 下载 `opdsforcomic.koplugin.zip`，解压出 `opdsforcomic.koplugin` 文件夹。
-2. 整个文件夹放进 KOReader 的 `plugins/`：Kobo `.adds/koreader/plugins/`，Kindle `koreader/plugins/`，Android `/sdcard/koreader/plugins/`，桌面 `~/.config/koreader/plugins/`。
+1. 从 [0.1.8 Release](https://github.com/hugo1120/opdsforcomic.koplugin/releases/tag/0.1.8) 下载 `opdsforcomic.koplugin.zip`，解压出 `opdsforcomic.koplugin` 文件夹。
+2. 整个文件夹覆盖放进 KOReader 的 `plugins/`：Kobo `.adds/koreader/plugins/`，Kindle `koreader/plugins/`，Android `/sdcard/koreader/plugins/`，桌面 `~/.config/koreader/plugins/`。
 3. 完全退出 KOReader 再启动。
 
 > 也可下载[当前源码 ZIP](https://github.com/hugo1120/opdsforcomic.koplugin/archive/refs/heads/main.zip)，解压后将 `opdsforcomic.koplugin-main` 改名为 `opdsforcomic.koplugin`。
@@ -83,13 +85,18 @@ Kobo 墨水屏实机，点图看原图 · on a Kobo, tap an image for the full s
 - **Komga 用 v1.2，不要用 v2**：v2 下 KOReader 不支持页流，预取和逐页加载会退化成整本下载。
 - 用户名密码：Komga 填你的 Komga 账号；Suwayomi 开了登录保护（`AUTH_MODE=basic_auth`）才需要填。
 
-**② 建快捷方式**：在任意文件夹新建一个**空文件**，扩展名改成 `.opdscomic`（文件名随意），回到文件管理器**点它**就直接进 OPDS 界面。
+**② 建快捷方式**：
+- **总入口**：任意文件夹新建一个**空文件**，扩展名改成 `.opdscomic`（例如 `漫画.opdscomic`），在文件管理器点击即进插件书库总列表；若文件名恰好与某个书库同名（如 `azusa.opdscomic`），则直达该书库。
+- **渠道 / 阅读历史直达**：在插件根目录**长按某个书库**点「创建快捷方式」，或点进任意子目录（如「阅读历史」/ `Keep Reading`）后点左上角菜单里的**书签图标**，直接在当前目录生成 `.opdscomic` 快捷方式。详见 [Wiki - 快捷方式指南](https://github.com/hugo1120/opdsforcomic.koplugin/wiki/Shortcuts)。
 
-**③ 阅读**：点屏幕**中间三分之一**唤出底部图标工具栏：适屏 / 旋转 / 跳页 / 裁剪 / 明暗 / 关闭。**长按「旋转」**打开显示面板（双页、拆页、从右到左、封面单屏）；**长按「跳页」**打开章节导航（前后各 5 章，当前章标「正在阅读」）；**长按「明暗」**打开设备前光面板（亮度、暖光，有的话）。「从右到左」默认开启，左开本漫画在面板里关掉。
+**③ 阅读与快捷手势**：
+- 点屏幕**中间三分之一**唤出底部图标工具栏：适屏 / 旋转 / 跳页 / 裁剪 / 明暗 / 关闭；适屏下支持左右滑翻页。
+- **长按「适屏」**：立即全刷清残影；**长按「旋转」**：打开 4 向旋转与显示面板；**长按「跳页」**：打开前后各 5 章导航；**长按「明暗」**：打开设备前光面板；**长按「关闭」**：直返章节列表。
+- 「从右到左」默认开启，左开本漫画在显示面板里切换为从左到右；需要反转点按与横滑翻页方向时，在显示面板里勾选「反转翻页」。
 
 **拆页**：有些资源把跨页存成一张横图，打开拆页后按中线切开，两页各占一屏。跳页面板与服务端进度使用原始源页号，底部进度条按实际显示屏数计算。拆页开关会保留到其他章节，识别为单页的源图仍完整显示一屏。已知短板：扫描时就转了 90° 的单页也可能被当成双页切开，遇到请关闭拆页。
 
-> 关闭阅读界面时，插件按最后成功显示的源页补报进度；本次未前进时不额外上报。双页记录画面中后一张源页，拆页记录源图编号。补报用于让缓存命中时的阅读进度也能同步到服务器。
+> 关闭阅读界面时，插件按最后成功显示的源页在后台队列补报进度，并在上报完成后自动刷新阅读历史等目录页；本次未前进时不额外上报。双页记录画面中后一张源页，拆页记录源图编号。
 
 ### 服务端
 
@@ -114,7 +121,7 @@ Kobo 墨水屏实机，点图看原图 · on a Kobo, tap an image for the full s
 
 ## English
 
-See the [0.1.7 Release](https://github.com/hugo1120/opdsforcomic.koplugin/releases/tag/0.1.7) for the changelog.
+See the [0.1.8 Release](https://github.com/hugo1120/opdsforcomic.koplugin/releases/tag/0.1.8) for the changelog and the [GitHub Wiki](https://github.com/hugo1120/opdsforcomic.koplugin/wiki) for the full guide.
 
 ### Features
 
@@ -122,16 +129,18 @@ Read comics straight from an OPDS server (Suwayomi, Komga, MangaAlpha) without d
 
 - **Page prefetching and caching**: dual-lane parallel prefetching; compressed data targets a 12 MiB RAM budget, keeping at least two pages; decoded whole pages and halves retain up to 10 MiB each and 20 MiB in total. An optional disk cache is off by default and capped at 64 MiB. These budgets do not cap peak process memory.
 - **Low-memory decoding for oversized images**: on a monochrome screen (a 512 MB Kobo, say), PNG/JPEG above roughly 8 megapixels take a low-memory path — PNG decodes straight to grayscale and is scaled natively to the screen panel size (×1.15 margin), while JPEG is scaled during decode to roughly 8 megapixels. Fit-to-screen sharpness is unchanged; zooming in shows less detail than the original. Colour screens and ordinary sizes are unaffected.
-- **Icon toolbar**: a bottom row of icons (Scale / Rotate / Go to / Crop / Tone / Close), same style as KOReader's own readers.
-- **Tone**: fix washed-out or too-dark scans — 0.5 – 0.9 brightens (step 0.1), **1.0 untouched**, 2 – 10 darkens (step 1.0). JPEG / PNG / GIF / WebP / SVG.
-- **Frontlight panel**: long press `Tone` in the toolbar for the device's frontlight — brightness, warmth where the device has it, and a colour configuration on boards with adjustable-temperature LEDs. It is KOReader's own panel, so it shows only what the device actually reports; on a reader with no frontlight the long press does nothing.
+- **4-way rotation & icon-first display panel**: long press `Rotate` for an icon-first display panel with **all 4 orientations** (90° CCW / 0° upright / 90° CW / 180° upside-down), Single / Two-page / Split, RTL / LTR, Cover-first, and Flip-tap, with minimal bottom underline indicators. Switching 90° CW ↔ 90° CCW reuses the decoded buffer without re-decoding or leaving two-page mode.
+- **Gestures & streamlined toolbar**: horizontal swipe page turns in fit-to-screen mode; center south-swipe accidental-close protection; clean `current / total` page status in the toolbar; long press `Scale` for an instant full refresh; long press `Close` to return straight to the chapter list.
+- **Tone & frontlight panel**: fix washed-out or too-dark scans — 0.5 – 0.9 brightens (step 0.1), **1.0 untouched** (with one-tap reset), 2 – 10 darkens (step 1.0), supporting JPEG / PNG / GIF / WebP / SVG. Long press `Tone` for the device's built-in frontlight panel (brightness, warmth where available; inert on devices without a frontlight).
 - **Auto margin crop** (off by default).
-- **Three display modes**: single / two pages / split — the split cuts a landscape spread scan back into two pages, and going landscape turns on two-page automatically.
-- **Folder shortcut**: a `.opdscomic` empty file opens the catalog with one tap.
-- **Suwayomi chapters open straight into the reader**: tapping a chapter skips the metadata page and the download dialog — two taps fewer per chapter.
-- **Chapter navigation**: turning past a chapter's last page offers to carry on, **naming the chapter**; long press `Go to` in the toolbar for five chapters either way.
+- **Per-catalog & subcatalog shortcuts (one-tap creation)**:
+  - Any empty `.opdscomic` file opens the catalog root list (or jumps straight into a server if named after it);
+  - Long press a root server (`Create shortcut`) or tap the `bookmark` icon in any subcatalog menu (such as History or Keep Reading) to generate a `.opdscomic` shortcut directly in your current FileManager folder — never storing plaintext passwords, resolving credentials by server name or exact `scheme://host:port` origin.
+- **Automatic post-reading catalog refresh & progress column**: after closing a chapter and finishing background progress reporting, the current OPDS feed (including History / Keep Reading / On Deck) refreshes asynchronously; catalog entries display a right-aligned progress column (`5/20` / `✓`).
+- **Suwayomi fast path & chapter hold menu**: tapping a chapter skips the metadata page and download dialog; long pressing a chapter offers 4 quick icon actions (open series chapter list / start from page 1 / choose page / details).
+- **Chapter navigation**: turning past a chapter's last page offers to carry on, naming the chapter; long press `Go to` in the toolbar for five chapters either way.
 - **Hardware page keys**, plus phone remote control of page turns, rotation and full refresh via the project below.
-- **Direct resume**: load the recorded source page first. Split mode saves progress by source image and may reopen on a different half of that image.
+- **Direct resume**: loads the recorded source page first. Split mode saves progress by source image and may reopen on a different half of that image.
 
 ### Companion: phone remote control
 
@@ -145,8 +154,8 @@ Nothing to configure on the plugin side: install the remote app and put both on 
 
 ### Installation
 
-1. Download `opdsforcomic.koplugin.zip` from the [0.1.7 Release](https://github.com/hugo1120/opdsforcomic.koplugin/releases/tag/0.1.7) and unzip it to get the `opdsforcomic.koplugin` folder.
-2. Move the whole folder into KOReader's `plugins/`: Kobo `.adds/koreader/plugins/`, Kindle `koreader/plugins/`, Android `/sdcard/koreader/plugins/`, desktop `~/.config/koreader/plugins/`.
+1. Download `opdsforcomic.koplugin.zip` from the [0.1.8 Release](https://github.com/hugo1120/opdsforcomic.koplugin/releases/tag/0.1.8) and unzip it to get the `opdsforcomic.koplugin` folder.
+2. Overwrite the whole folder inside KOReader's `plugins/`: Kobo `.adds/koreader/plugins/`, Kindle `koreader/plugins/`, Android `/sdcard/koreader/plugins/`, desktop `~/.config/koreader/plugins/`.
 3. Quit KOReader completely and start it again.
 
 > Alternatively, download the [current source ZIP](https://github.com/hugo1120/opdsforcomic.koplugin/archive/refs/heads/main.zip) and rename the extracted `opdsforcomic.koplugin-main` folder to `opdsforcomic.koplugin`.
@@ -165,13 +174,18 @@ Nothing to configure on the plugin side: install the remote app and put both on 
 - **On Komga use v1.2, not v2**: KOReader does not support page streaming over v2, which breaks prefetching and per-page loading.
 - Credentials: Komga wants your Komga account; Suwayomi only when login protection is on (`AUTH_MODE=basic_auth`).
 
-**② Make a shortcut**: create an **empty file** with a `.opdscomic` extension (any name) in any folder; back in the file manager, **tap it** to open the catalog.
+**② Shortcuts**:
+- **Root entry**: create an **empty file** with a `.opdscomic` extension in any folder and tap it in the file manager (if named after a configured server, it jumps straight into that server).
+- **Direct channel / History shortcuts**: long press a server in the root list (`Create shortcut`), or open any subcatalog (History, Keep Reading, a library, or a series) and tap the **bookmark icon** in the top-left catalog menu to save a `.opdscomic` shortcut in your current folder. See [Wiki - Shortcuts](https://github.com/hugo1120/opdsforcomic.koplugin/wiki/Shortcuts).
 
-**③ Read**: tap the **middle third** of the screen for the bottom icon toolbar: Scale / Rotate / Go to / Crop / Tone / Close. **Long press Rotate** for the display panel (two pages, split, right to left, cover first); **long press the `Go to` icon** for the chapter navigator — five chapters either way, with the current one marked; **long press `Tone`** for the device's frontlight panel (brightness, warmth where available). "Right to left" is on by default; turn it off for left-bound books.
+**③ Read & gestures**:
+- Tap the **middle third** of the screen for the bottom icon toolbar: Scale / Rotate / Go to / Crop / Tone / Close. Swipe left/right to turn pages when fit-to-screen.
+- **Long press `Scale`**: instant full refresh; **long press `Rotate`**: 4-way orientation & display panel; **long press `Go to`**: chapter navigator (±5 chapters); **long press `Tone`**: device frontlight panel; **long press `Close`**: return to chapter list.
+- "Right to left" is on by default; switch to LTR for left-bound books, or enable "Flip tap" to invert left/right tap and swipe directions.
 
 **Split**: a spread stored as one landscape image is cut at the middle, so each half gets its own screen. `Go to` and server progress use original source page numbers; the bottom progress bar counts display screens. The split setting persists across chapters, and images identified as single pages remain one whole screen. Known gap: a single page stored a quarter-turn rotated may also be identified as a spread; turn the switch off for those.
 
-> Closing the reader reports the last successfully displayed source page if you advanced during the session. Two-page mode reports the latter source page in the view; split mode reports the source image number. This also synchronizes progress when page turns use cached images.
+> Closing the reader reports the last successfully displayed source page via a background queue if you advanced during the session, then refreshes the current feed (such as History) once the report finishes. Two-page mode reports the latter source page in the view; split mode reports the source image number.
 
 ### Server side
 

@@ -1310,7 +1310,27 @@ end
 --- chapter list to speak of -- a single cover, a plain download. Nil is the
 --- whole switch: with it the reader behaves exactly as it did before, including
 --- doing nothing at all at the ends of the list.
+function OPDSPSE:attachUnderlineIndicator(btn)
+    if not btn or btn._opds_underline_bound then return end
+    btn._opds_underline_bound = true
+    local Blitbuffer = require("ffi/blitbuffer")
+    local paintTo = btn.paintTo
+    function btn:paintTo(bb, x, y)
+        paintTo(self, bb, x, y)
+        if self._opds_active and self.enabled ~= false and self.dimen and self.dimen.w and self.dimen.h then
+            local bar_h = math.max(3, Screen:scaleBySize(3))
+            local content_w = self.label_widget and self.label_widget.getSize and self.label_widget:getSize().w or math.floor(self.dimen.w * 0.45)
+            local bar_w = math.min(self.dimen.w - Screen:scaleBySize(12), math.max(Screen:scaleBySize(18), content_w))
+            local bx = x + math.floor((self.dimen.w - bar_w) / 2)
+            local by = y + self.dimen.h - bar_h - Screen:scaleBySize(1)
+            bb:paintRect(bx, by, bar_w, bar_h, Blitbuffer.COLOR_BLACK)
+        end
+    end
+end
+
 function OPDSPSE:streamPages(remote_url, count, continue, username, password, last_page_read, chapter_nav)
+    local on_close = self._next_on_close
+    self._next_on_close = nil
     local Perf = require("opdsforcomic_perf")
     local prefetch_state = { direction = 1, inflight = {} }
     -- Counts turns so the first one of a chapter can arm the look-ahead with no
@@ -1377,7 +1397,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     -- breaker's own line ("N failures in 60 s") is the other place a
     -- log says which of the two it came from. The label stays "perf-fixes" so
     -- the tooling that slices on it keeps working.
-    log("opening stream: %d pages [perf-fixes 0.1.7]", count)
+    log("opening stream: %d pages [perf-fixes 0.1.8]", count)
 
     -- Raw image bytes, keyed by 0-based page index (ImageViewer page numbers
     -- are 1-based, so index == key - 1, as elsewhere in this file).
@@ -2346,6 +2366,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     end
 
     local ImageViewer = require("ui/widget/imageviewer")
+    local ROTATE_CCW_KEY = "opdsforcomic_rotate_ccw"
     viewer = ImageViewer:new{
         image = page_table,
         fullscreen = true,
@@ -2354,6 +2375,9 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         images_list_nb = math.max(2, slotCount()),
         _new_image_wg = function(this)
             ImageViewer._new_image_wg(this)
+            if this.rotated and this._image_wg then
+                this._image_wg.rotation_angle = G_reader_settings:isTrue(ROTATE_CCW_KEY) and 270 or 90
+            end
             Perf.prepareWidget(this._image_wg, log, now)
         end,
     }
@@ -2402,6 +2426,53 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     -- source page. Recount after learning whether that page holds one or two
     -- screens; learnSlots keeps the count current on subsequent page turns.
     viewer._images_list_nb = slotCount()
+
+    local orig_on_tap = viewer.onTap
+    local orig_on_swipe = viewer.onSwipe
+    local INVERT_TAP_KEY = "opdsforcomic_invert_tap"
+    do
+        local Device = require("device")
+        local BD = require("ui/bidi")
+        viewer.onTap = function(this, arg, ges)
+            if this._images_list and ges and ges.pos and G_reader_settings:isTrue(INVERT_TAP_KEY)
+                and this.main_frame and this.main_frame.dimen
+                and not ges.pos:notIntersectWith(this.main_frame.dimen) then
+                local w, h = Screen:getWidth(), Screen:getHeight()
+                if not Device:hasMultitouch() and not this.buttons_visible
+                    and ges.pos.x < w / 10 and ges.pos.y > h * 9 / 10 then
+                    return orig_on_tap(this, arg, ges)
+                end
+                if ges.pos.x < w / 3 then
+                    if BD.mirroredUILayout() then this:onShowPrevImage() else this:onShowNextImage() end
+                    return true
+                elseif ges.pos.x > w * 2 / 3 then
+                    if BD.mirroredUILayout() then this:onShowNextImage() else this:onShowPrevImage() end
+                    return true
+                end
+            end
+            return orig_on_tap(this, arg, ges)
+        end
+        viewer.onSwipe = function(this, arg, ges)
+            if this._images_list and this.scale_factor == 0 then
+                local dir = ges.direction
+                if dir == "west" or dir == "east" then
+                    local inv = G_reader_settings:isTrue(INVERT_TAP_KEY)
+                    if (dir == "west") ~= inv then
+                        this:onShowNextImage()
+                    else
+                        this:onShowPrevImage()
+                    end
+                    return true
+                elseif dir == "south" then
+                    local w = Screen:getWidth()
+                    if ges.pos.x >= w / 8 and ges.pos.x <= w * 7 / 8 then
+                        return true
+                    end
+                end
+            end
+            return orig_on_swipe(this, arg, ges)
+        end
+    end
 
     -- A turn that could not move: the reader has run off the end of the chapter
     -- and is asking for more. That is the only form this moment takes -- see
@@ -2670,136 +2741,238 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     local function showDisplayDialog()
         local ButtonDialog = require("ui/widget/buttondialog")
         local dialog
+        local function syncDisplayButtons()
+            local button_table = dialog and (dialog.button_table or dialog.buttontable)
+            if not button_table or not button_table.getButtonById then return end
+            local function set(id, active)
+                local btn = button_table:getButtonById(id)
+                if btn then
+                    self:attachUnderlineIndicator(btn)
+                    btn._opds_active = active and true or false
+                end
+            end
+            set("dir_90ccw", viewer.rotated and G_reader_settings:isTrue(ROTATE_CCW_KEY))
+            set("dir_0", not viewer.rotated and not G_reader_settings:isTrue(INVERT_KEY))
+            set("dir_90cw", viewer.rotated and not G_reader_settings:isTrue(ROTATE_CCW_KEY))
+            set("dir_180", not viewer.rotated and G_reader_settings:isTrue(INVERT_KEY))
+            set("mode_single", not dualPageOn() and not splitOn())
+            set("mode_dual", dualPageOn())
+            set("mode_split", splitOn())
+            set("dir_rtl", (dualPageOn() or splitOn()) and rtlReading())
+            set("dir_ltr", (dualPageOn() or splitOn()) and not rtlReading())
+            set("opt_cover", dualPageOn() and dualCoverFirst())
+            set("opt_invert_tap", G_reader_settings:isTrue(INVERT_TAP_KEY))
+        end
+        local function clearInvert()
+            if G_reader_settings:isTrue(INVERT_KEY) then
+                G_reader_settings:flipNilOrFalse(INVERT_KEY)
+                Screen:setRotationMode((Screen:getRotationMode() + INVERT_180) % 4)
+                UIManager:setDirty("all", "full")
+                return true
+            end
+            return false
+        end
+        local function setSideways(want_ccw)
+            local inverted = clearInvert()
+            local changed = G_reader_settings:isTrue(ROTATE_CCW_KEY) ~= want_ccw
+            if changed then
+                G_reader_settings:saveSetting(ROTATE_CCW_KEY, want_ccw)
+            end
+            if not viewer.rotated then
+                toggleRotation()
+            elseif changed or inverted then
+                viewer:update()
+            end
+            syncDisplayButtons()
+            UIManager:setDirty(dialog, "ui")
+        end
         dialog = ButtonDialog:new{
             title = L("Display", "显示方式"),
             title_align = "center",
+            width_factor = 0.78,
+            use_info_style = false,
             buttons = {
                 {
                     {
-                        text = L("Rotate 90°", "旋转 90°"),
+                        id = "dir_90ccw",
+                        icon = "rotation.P.90CCW",
+                        no_vertical_sep = true,
+                        callback = function() setSideways(true) end,
+                    },
+                    {
+                        id = "dir_0",
+                        icon = "rotation.P.0UR",
+                        no_vertical_sep = true,
                         callback = function()
-                            UIManager:close(dialog)
-                            toggleRotation()
+                            clearInvert()
+                            if viewer.rotated then toggleRotation() end
+                            syncDisplayButtons()
+                            UIManager:setDirty(dialog, "ui")
+                        end,
+                    },
+                    {
+                        id = "dir_90cw",
+                        icon = "rotation.P.90CW",
+                        no_vertical_sep = true,
+                        callback = function() setSideways(false) end,
+                    },
+                    {
+                        id = "dir_180",
+                        icon = "rotation.P.180UD",
+                        no_vertical_sep = true,
+                        callback = function()
+                            if not G_reader_settings:isTrue(INVERT_KEY) then
+                                G_reader_settings:saveSetting(INVERT_KEY, true)
+                                Screen:setRotationMode(
+                                    (Screen:getRotationMode() + INVERT_180) % 4)
+                                UIManager:setDirty("all", "full")
+                            end
+                            if viewer.rotated then toggleRotation() end
+                            syncDisplayButtons()
+                            UIManager:setDirty(dialog, "ui")
                         end,
                     },
                 },
                 {
                     {
-                        text = L("Two pages", "双页显示"),
-                        checked_func = dualPageOn,
+                        id = "mode_single",
+                        icon = "zoom.page",
+                        no_vertical_sep = true,
                         callback = function()
-                            local src = currentSourcePage()
-                            -- The two rows below gate on dualPageOn() through
-                            -- enabled_func, which Button evaluates at paint time
-                            -- only for the rows it repaints -- and a tap
-                            -- repaints just its own row. Without this, opening
-                            -- dual mode leaves them greyed out until something
-                            -- else forces a full refresh.
-                            local want = not dualPageOn()
-                            if want then
-                                -- Two modes answering the same question: the
-                                -- tap has to turn the other one off, or it would
-                                -- do nothing at all behind dualPageOn()'s mask.
-                                G_reader_settings:saveSetting(SPLIT_KEY, false)
+                            if not dualPageOn() and not splitOn() then
+                                syncDisplayButtons()
+                                UIManager:setDirty(dialog, "ui")
+                                return
                             end
-                            G_reader_settings:saveSetting(DUAL_KEY, want)
-                            -- Chosen by hand, so it outlives this chapter: the
-                            -- entry sync only drops rotation-made values.
+                            local src = currentSourcePage()
+                            G_reader_settings:saveSetting(SPLIT_KEY, false)
+                            G_reader_settings:saveSetting(DUAL_KEY, false)
+                            G_reader_settings:saveSetting(DUAL_AUTO_KEY, false)
+                            applyDisplayModeChange(src, "single")
+                            syncDisplayButtons()
+                            UIManager:setDirty(dialog, "ui")
+                        end,
+                    },
+                    {
+                        id = "mode_dual",
+                        icon = "book.opened",
+                        no_vertical_sep = true,
+                        callback = function()
+                            if dualPageOn() then
+                                syncDisplayButtons()
+                                UIManager:setDirty(dialog, "ui")
+                                return
+                            end
+                            local src = currentSourcePage()
+                            G_reader_settings:saveSetting(SPLIT_KEY, false)
+                            G_reader_settings:saveSetting(DUAL_KEY, true)
                             G_reader_settings:saveSetting(DUAL_AUTO_KEY, false)
                             applyDisplayModeChange(src, "two-pages")
+                            syncDisplayButtons()
                             UIManager:setDirty(dialog, "ui")
                         end,
                     },
-                },
-                {
                     {
-                        text = L("Split two-page scans", "拆开双页扫描"),
-                        checked_func = splitOn,
+                        id = "mode_split",
+                        icon = "zoom.column",
+                        no_vertical_sep = true,
                         callback = function()
-                            local src = currentSourcePage()
-                            local want = not splitOn()
-                            if want then
-                                -- Exclusive the other way round: dual-page
-                                -- would show four pages of a split chapter.
-                                G_reader_settings:saveSetting(DUAL_KEY, false)
-                                G_reader_settings:saveSetting(DUAL_AUTO_KEY, false)
+                            if splitOn() then
+                                syncDisplayButtons()
+                                UIManager:setDirty(dialog, "ui")
+                                return
                             end
-                            G_reader_settings:saveSetting(SPLIT_KEY, want)
+                            local src = currentSourcePage()
+                            G_reader_settings:saveSetting(DUAL_KEY, false)
+                            G_reader_settings:saveSetting(DUAL_AUTO_KEY, false)
+                            G_reader_settings:saveSetting(SPLIT_KEY, true)
                             applyDisplayModeChange(src, "split")
-                            -- Same repaint note as the row above: this changes
-                            -- whether the dual-page and direction rows are
-                            -- live, and a tap only repaints its own.
+                            syncDisplayButtons()
                             UIManager:setDirty(dialog, "ui")
                         end,
                     },
                 },
                 {
                     {
-                        text = L("Right to left", "从右到左"),
-                        checked_func = rtlReading,
+                        id = "dir_rtl",
+                        icon = "direction.RLTB",
+                        no_vertical_sep = true,
                         enabled_func = function()
                             return dualPageOn() or splitOn()
                         end,
                         callback = function()
-                            G_reader_settings:saveSetting(DUAL_RTL_KEY, not rtlReading())
-                            -- The halves are named by position in the pair, not
-                            -- by where they sit on the sheet, so flipping the
-                            -- direction swaps which physical half each key
-                            -- stands for -- while half_crop_cache holds a box
-                            -- measured on the other one. Left in place it would
-                            -- trim this half by the other half's margins. Dropped
-                            -- rather than re-keyed: the next render measures it
-                            -- again, once. crop_cache is deliberately untouched,
-                            -- because a whole sheet does not move.
+                            if rtlReading() then
+                                syncDisplayButtons()
+                                UIManager:setDirty(dialog, "ui")
+                                return
+                            end
+                            G_reader_settings:saveSetting(DUAL_RTL_KEY, true)
                             half_crop_cache = {}
                             reloadCurrentPage("right-to-left")
+                            syncDisplayButtons()
+                            UIManager:setDirty(dialog, "ui")
+                        end,
+                    },
+                    {
+                        id = "dir_ltr",
+                        icon = "direction.LRTB",
+                        no_vertical_sep = true,
+                        enabled_func = function()
+                            return dualPageOn() or splitOn()
+                        end,
+                        callback = function()
+                            if not rtlReading() then
+                                syncDisplayButtons()
+                                UIManager:setDirty(dialog, "ui")
+                                return
+                            end
+                            G_reader_settings:saveSetting(DUAL_RTL_KEY, false)
+                            half_crop_cache = {}
+                            reloadCurrentPage("right-to-left")
+                            syncDisplayButtons()
+                            UIManager:setDirty(dialog, "ui")
                         end,
                     },
                 },
+                {},
                 {
                     {
-                        text = L("First page is cover", "首页单独显示"),
-                        checked_func = dualCoverFirst,
-                        -- No row of its own for the split: there the sheet is
-                        -- measured, so a cover that holds one page is simply
-                        -- left whole and needs no telling.
+                        id = "opt_cover",
+                        text = L("Cover", "封面单页"),
+                        no_vertical_sep = true,
                         enabled_func = dualPageOn,
                         callback = function()
                             local src = currentSourcePage()
                             G_reader_settings:flipNilOrFalse(DUAL_COVER_KEY)
                             applyDisplayModeChange(src, "cover-first")
+                            syncDisplayButtons()
+                            UIManager:setDirty(dialog, "ui")
+                        end,
+                    },
+                    {
+                        id = "opt_invert_tap",
+                        text = L("Flip tap", "反转翻页"),
+                        no_vertical_sep = true,
+                        callback = function()
+                            G_reader_settings:flipNilOrFalse(INVERT_TAP_KEY)
+                            syncDisplayButtons()
+                            UIManager:setDirty(dialog, "ui")
                         end,
                     },
                 },
+                {},
                 {
                     {
-                        text = L("Upside down (left hand)", "倒置 180°（左手）"),
-                        -- The check is the setting; the rotation follows it.
-                        checked_func = function()
-                            return G_reader_settings:isTrue(INVERT_KEY)
-                        end,
+                        icon = "close",
+                        no_vertical_sep = true,
                         callback = function()
-                            -- Flipping the screen swaps the physical page-turn
-                            -- keys on its own (input.lua's rotation_map), so a
-                            -- left-hand grip gets one action, not two. The
-                            -- current page needs no re-render: the rotation is
-                            -- screen-level and the page buffer is untouched.
-                            -- A 180° turn keeps the same portrait/landscape
-                            -- class (mode bit 0 unchanged), so it is just
-                            -- rotate-and-repaint without a layout pass, exactly
-                            -- as ReaderView:rotate treats its own 180° (it
-                            -- compares bit.band(mode, 1) and takes the no-
-                            -- layout branch, flushing the screen with nil).
-                            G_reader_settings:flipNilOrFalse(INVERT_KEY)
-                            Screen:setRotationMode(
-                                (Screen:getRotationMode() + INVERT_180) % 4)
-                            UIManager:setDirty("all", "full")
-                            UIManager:setDirty(dialog, "ui")
+                            UIManager:close(dialog)
                         end,
                     },
                 },
             },
         }
+        syncDisplayButtons()
         UIManager:show(dialog)
     end
 
@@ -3063,14 +3236,22 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         -- The stash holds a buffer, not a box, so it has to be let go by hand
         -- rather than dropped with the two tables above.
         dropStash()
+        if this._status_text then
+            this._status_text:free()
+            this._status_text = nil
+        end
         if this._images_list_nb and this._images_list_nb <= 1 and this.progress_container then
             this.progress_container:free()
             this.progress_container = nil
         end
         -- Queue after closing; the report itself runs off the UI thread.
         -- Not guarded on `closed`: this chapter still owns its final position.
+        local notify_close = on_close and not this._switching_chapter
         UIManager:scheduleIn(PROGRESS_REPORT_DELAY, function()
             reportProgress(last_source)
+            if notify_close then
+                worker.progress_queue:whenIdle(on_close)
+            end
         end)
         return orig_on_close_widget(this, ...)
     end
@@ -3150,6 +3331,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                     -- id "scale" is required by ImageViewer:update()
                     id = "scale",
                     icon = "appbar.pagefit",
+                    no_vertical_sep = true,
                     callback = function()
                         viewer.scale_factor = viewer._scale_to_fit and 1 or 0
                         viewer._scale_to_fit = not viewer._scale_to_fit
@@ -3157,11 +3339,16 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                         viewer._center_y_ratio = 0.5
                         viewer:update()
                     end,
+                    hold_callback = function()
+                        viewer.dithered = true
+                        UIManager:setDirty(nil, "full", nil, true)
+                    end,
                 },
                 {
                     -- id "rotate" is required by ImageViewer:update()
                     id = "rotate",
                     icon = "appbar.rotation",
+                    no_vertical_sep = true,
                     -- toggleRotation also turns dual-page on and off with the
                     -- rotation, so it may have to re-pair the pages and redraw.
                     -- When neither the pairing nor the crop changed, it only
@@ -3171,7 +3358,8 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                 },
                 {
                     id = "goto",
-                    icon = "appbar.search",
+                    icon = "appbar.navigation",
+                    no_vertical_sep = true,
                     -- Both numbers are read at tap time: the split learns what
                     -- each sheet holds as it reads, so where the reader is moves
                     -- during a chapter even though the total does not.
@@ -3183,6 +3371,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                 {
                     id = "crop",
                     icon = "appbar.crop",
+                    no_vertical_sep = true,
                     -- The checkmark is gone along with the text. Button paints
                     -- a ✓ by appending to its text and refreshing the label
                     -- with setText(), and an icon button's label is an
@@ -3207,6 +3396,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                 {
                     id = "darken",
                     icon = "appbar.contrast",
+                    no_vertical_sep = true,
                     callback = function()
                         -- Re-renders the current page on close only, not per
                         -- tick: a tick is a ~1.3 s decode-and-crop, far too slow
@@ -3223,8 +3413,6 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                         local before = gammaValue()
                         UIManager:show(SpinWidget:new{
                             title_text = L("Tone", "明暗"),
-                            info_text = L("1.0 is untouched: above darkens, below brightens. The steps above 1.0 are coarse because a small gamma is invisible on e-ink.",
-                                          "1.0 为原样：大于 1 加深，小于 1 提亮。1.0 以上的档位跨度大，因为小幅调整在墨水屏上看不出来。"),
                             -- A value_table, not a range: the ladder carries two
                             -- resolutions and one value_step cannot express both.
                             -- The entries are what gets printed, which is also
@@ -3239,7 +3427,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                             -- under a label reading "Default value: 1.0". This
                             -- one writes the setting itself; the close callback
                             -- below is what re-renders.
-                            extra_text = L("Back to 1.0", "恢复原样 1.0"),
+                            extra_text = "\u{f021} 1.0",
                             extra_callback = function()
                                 G_reader_settings:saveSetting(DARKEN_KEY, DARKEN_DEFAULT)
                             end,
@@ -3275,13 +3463,71 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                 {
                     id = "close",
                     icon = "close",
+                    no_vertical_sep = true,
                     callback = function() viewer:onClose() end,
+                    hold_callback = chapter_nav and function()
+                        if chapter_nav.show_list then chapter_nav.show_list() end
+                        viewer:onClose()
+                    end or nil,
                 },
             },
         },
         zero_sep = true,
         show_parent = viewer,
     }
+
+    local function syncToolbarState()
+        local button_table = viewer.button_table
+        if not button_table then return end
+        local function set(id, active)
+            local btn = button_table:getButtonById(id)
+            if btn then
+                self:attachUnderlineIndicator(btn)
+                btn.frame.invert = false
+                btn._opds_active = active and true or false
+            end
+        end
+        set("scale", not viewer._scale_to_fit)
+        set("rotate", viewer.rotated and true or false)
+        set("crop", G_reader_settings:isTrue(AUTOCROP_KEY))
+        set("darken", gammaValue() ~= DARKEN_DEFAULT)
+    end
+    syncToolbarState()
+
+    local status_text
+    local formatStatus
+    do
+        local TextWidget = require("ui/widget/textwidget")
+        local VerticalGroup = require("ui/widget/verticalgroup")
+        local Font = require("ui/font")
+        local Size = require("ui/size")
+        formatStatus = function()
+            return string.format("%d / %d", currentSourcePage() or 1, count)
+        end
+        status_text = TextWidget:new{
+            text = formatStatus(),
+            face = Font:getFace("smallinfofont"),
+            max_width = viewer.width - 2 * viewer.button_padding,
+        }
+        viewer._status_text = status_text
+        viewer.button_container = VerticalGroup:new{
+            align = "center",
+            CenterContainer:new{
+                dimen = Geom:new{
+                    w = viewer.width,
+                    h = status_text:getSize().h + 2 * Size.padding.default,
+                },
+                status_text,
+            },
+            CenterContainer:new{
+                dimen = Geom:new{
+                    w = viewer.width,
+                    h = viewer.button_table:getSize().h,
+                },
+                viewer.button_table,
+            },
+        }
+    end
 
     -- ImageViewer:update() relabels the scale/rotate buttons via setText(),
     -- which on these icon-carrying buttons would rebuild them as text buttons
@@ -3290,15 +3536,15 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     -- themselves are still required by update(), and the wrapper keeps them.
     for _, btn_id in ipairs({ "scale", "rotate" }) do
         local btn = viewer.button_table:getButtonById(btn_id)
-        function btn:setText() end
+        if btn_id == "scale" then
+            function btn:setText()
+                status_text:setText(formatStatus())
+                syncToolbarState()
+            end
+        else
+            function btn:setText() end
+        end
     end
-    viewer.button_container = CenterContainer:new{
-        dimen = Geom:new{
-            w = viewer.width,
-            h = viewer.button_table:getSize().h,
-        },
-        viewer.button_table,
-    }
 
     -- Nothing to re-render: the rotation the constructor wanted was dropped
     -- above before the image widget was built, so what it painted is already
@@ -3359,14 +3605,32 @@ function OPDSPSE:jumpToPage(viewer, count, current_source, to_slot)
         buttons = {
             {
                 {
-                    text = _("Cancel"),
+                    icon = "chevron.first",
+                    no_vertical_sep = true,
+                    callback = function()
+                        UIManager:close(input_dialog)
+                        viewer:switchToImageNum(to_slot and to_slot(1) or 1)
+                    end,
+                },
+                {
+                    icon = "chevron.last",
+                    no_vertical_sep = true,
+                    callback = function()
+                        UIManager:close(input_dialog)
+                        viewer:switchToImageNum(to_slot and to_slot(total) or total)
+                    end,
+                },
+                {
+                    icon = "close",
                     id = "close",
+                    no_vertical_sep = true,
                     callback = function()
                         UIManager:close(input_dialog)
                     end,
                 },
                 {
-                    text = _("Stream"),
+                    icon = "check",
+                    no_vertical_sep = true,
                     is_enter_default = true,
                     callback = function()
                         local page_num = input_dialog:getInputValue()
@@ -3383,7 +3647,7 @@ function OPDSPSE:jumpToPage(viewer, count, current_source, to_slot)
                         end
                     end,
                 },
-            }
+            },
         },
     }
     UIManager:show(input_dialog)
@@ -3508,6 +3772,7 @@ function OPDSPSE:showChapterChooser(viewer, nav, forward, wide, total)
     --- reportProgress closes over the stream URL of the chapter it was built for.
     local function goTo(entry)
         UIManager:close(dialog)
+        viewer._switching_chapter = true
         viewer:onClose()
         nav.open(entry)
     end
@@ -3534,6 +3799,7 @@ function OPDSPSE:showChapterChooser(viewer, nav, forward, wide, total)
             -- This lets Button shrink the font and fall back to two wrapped lines
             -- instead of cutting the name off.
             avoid_text_truncation = true,
+            align = "left",
             text = nameOf(entry),
             callback = function() goTo(entry) end,
         }
@@ -3578,9 +3844,9 @@ function OPDSPSE:showChapterChooser(viewer, nav, forward, wide, total)
         -- have no reason to doubt.
         local ordered
         if forward then
-            ordered = { { later, L("Next chapter", "下一章") }, { earlier, L("Previous chapter", "上一章") } }
+            ordered = { { later, "\u{25B6}" }, { earlier, "\u{25C0}" } }
         else
-            ordered = { { earlier, L("Previous chapter", "上一章") }, { later, L("Next chapter", "下一章") } }
+            ordered = { { earlier, "\u{25C0}" }, { later, "\u{25B6}" } }
         end
         for _, pair in ipairs(ordered) do
             -- Always two pairs, but the entry inside one of them is nil at the
@@ -3592,20 +3858,33 @@ function OPDSPSE:showChapterChooser(viewer, nav, forward, wide, total)
                 -- One line, not two, because Button's label is a single-line
                 -- TextWidget: a newline in `text` does not break the line, it
                 -- just puts an unmatched glyph in it.
-                row.text = pair[2] .. " · " .. row.text
+                row.text = pair[2] .. " " .. row.text
                 table.insert(rows, { row })
             end
         end
-        table.insert(rows, {
+        local bottom = {
             {
-                text = L("More chapters…", "更多章节…"),
+                icon = "appbar.menu",
+                no_vertical_sep = true,
                 callback = function()
                     UIManager:close(dialog)
                     self:showChapterChooser(viewer, nav, forward, true, total)
                 end,
             },
-            { text = _("Cancel"), callback = dismiss },
-        })
+        }
+        if forward and not later then
+            table.insert(bottom, {
+                icon = "appbar.filebrowser",
+                no_vertical_sep = true,
+                callback = function()
+                    UIManager:close(dialog)
+                    if nav.show_list then nav.show_list() end
+                    viewer:onClose()
+                end,
+            })
+        end
+        table.insert(bottom, { icon = "close", no_vertical_sep = true, callback = dismiss })
+        table.insert(rows, bottom)
     else
         for i = #before, 1, -1 do
             table.insert(rows, { chapterRow(before[i]) })
@@ -3614,8 +3893,9 @@ function OPDSPSE:showChapterChooser(viewer, nav, forward, wide, total)
             -- The anchor the rest of the list is read around. Not tappable:
             -- re-opening the chapter already on screen would close the viewer and
             -- re-fetch what is decoded in front of the reader.
-            text = L("Reading now", "正在阅读") .. " · " .. nameOf(chapters[index]),
+            text = "\u{25CF} " .. nameOf(chapters[index]),
             avoid_text_truncation = true,
+            align = "left",
             enabled = false,
         } })
         for _, entry in ipairs(after) do
@@ -3623,26 +3903,15 @@ function OPDSPSE:showChapterChooser(viewer, nav, forward, wide, total)
         end
         table.insert(rows, {
             {
-                text = L("Back to chapter list", "返回章节列表"),
+                icon = "appbar.filebrowser",
+                no_vertical_sep = true,
                 callback = function()
                     UIManager:close(dialog)
-                    -- The chapter list is the browser under the reader, so
-                    -- closing the viewer is the way back -- but only when the
-                    -- browser is already showing that list, which is the case
-                    -- this button was written for: a chapter tapped in the
-                    -- series' own chapter list. A chapter tapped in History
-                    -- leaves the browser on History, a list of other books,
-                    -- and the button promises the chapters. So the list is
-                    -- opened first, while the reader still covers the screen:
-                    -- the fetch it costs is blocking, and behind the reader is
-                    -- the one place nobody sees it. Opening it after the close
-                    -- would put the wrong list on screen first. Left nil when
-                    -- there is nothing to open, and then this is just a close.
                     if nav.show_list then nav.show_list() end
                     viewer:onClose()
                 end,
             },
-            { text = _("Cancel"), callback = dismiss },
+            { icon = "close", no_vertical_sep = true, callback = dismiss },
         })
     end
 
@@ -3650,6 +3919,8 @@ function OPDSPSE:showChapterChooser(viewer, nav, forward, wide, total)
         title = wide and L("Chapters", "章节")
             or (forward and L("End of chapter", "本章结束") or L("Start of chapter", "本章开头")),
         title_align = "center",
+        use_info_style = false,
+        width_factor = 0.84,
         buttons = rows,
     }
     log("chapter chooser: %s, %d row(s), %d pages in this one",

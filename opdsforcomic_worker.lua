@@ -232,7 +232,14 @@ end
 function Queue:_next()
     if self.closed or self.active then return end
     local task = table.remove(self.pending, 1)
-    if not task then return end
+    if not task then
+        local waiters = self.idle_waiters
+        if waiters and #waiters > 0 then
+            self.idle_waiters = nil
+            for _, fn in ipairs(waiters) do pcall(fn) end
+        end
+        return
+    end
     self.active = task
     task.worker = Worker:new(self.options)
     local function completed(data, reason, timing)
@@ -256,10 +263,20 @@ function Queue:submit(session, fetch, done)
     return true
 end
 
+function Queue:whenIdle(fn)
+    if self.closed or type(fn) ~= "function" then return end
+    if not self.active and #self.pending == 0 then
+        pcall(fn)
+        return
+    end
+    self.idle_waiters = self.idle_waiters or {}
+    self.idle_waiters[#self.idle_waiters + 1] = fn
+end
+
 function Queue:close()
     self.closed = true
     for _, session in pairs(self.sessions) do session.obsolete = true end
-    self.sessions, self.pending = {}, {}
+    self.sessions, self.pending, self.idle_waiters = {}, {}, nil
     if self.active then
         self.active.worker:close()
         self.active = nil

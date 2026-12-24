@@ -114,7 +114,7 @@ end
 --- pick a server -- one shortcut per catalog -- is the obvious next step and is
 --- deliberately not taken until somebody wants it.
 function OPDS:openFile(file)
-    self:onShowOPDSForComicCatalog()
+    self:onShowOPDSForComicCatalog(file)
 end
 
 function OPDS:loadSettings()
@@ -151,7 +151,7 @@ function OPDS:addToMainMenu(menu_items)
     end
 end
 
-function OPDS:onShowOPDSForComicCatalog()
+function OPDS:onShowOPDSForComicCatalog(shortcut_file)
     self:loadSettings()
     self.opds_browser = OPDSBrowser:new{
         settings = self.opds_settings,
@@ -182,6 +182,13 @@ function OPDS:onShowOPDSForComicCatalog()
         end,
     }
     UIManager:show(self.opds_browser)
+    if type(shortcut_file) == "string" and shortcut_file ~= "" then
+        UIManager:nextTick(function()
+            if self.opds_browser then
+                self.opds_browser:openShortcut(shortcut_file)
+            end
+        end)
+    end
 end
 
 function OPDS:showFileDownloadedDialog(file)

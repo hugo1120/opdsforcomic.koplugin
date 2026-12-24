@@ -34,6 +34,157 @@ local CatalogCache = Cache:new{
     avg_itemsize = math.ceil(8 * 1024 * 1024 / 20),
 }
 
+local ok_time, monotonic_time = pcall(require, "ui/time")
+local function browserNow()
+    if ok_time and monotonic_time and monotonic_time.now and monotonic_time.to_s then
+        local v = monotonic_time.now()
+        if type(v) == "number" then return monotonic_time.to_s(v) end
+    end
+    return require("socket").gettime()
+end
+
+local function L(en, zh)
+    local lang = _.current_lang
+    if lang and lang:sub(1, 2) == "zh" then return zh end
+    return en
+end
+
+local function isHistoryUrl(item_url)
+    if type(item_url) ~= "string" then return false end
+    local lower = item_url:lower()
+    return lower:find("history", 1, true) ~= nil
+        or lower:find("keep-reading", 1, true) ~= nil
+        or lower:find("on-deck", 1, true) ~= nil
+        or lower:find("ondeck", 1, true) ~= nil
+end
+
+local function urlOrigin(u)
+    if type(u) ~= "string" then return nil end
+    local parsed = url.parse(u)
+    if not parsed or not parsed.scheme or not parsed.host then return nil end
+    local scheme = parsed.scheme:lower()
+    local port = parsed.port
+    if not port or port == "" then
+        port = scheme == "https" and "443" or "80"
+    end
+    return scheme .. "://" .. parsed.host:lower() .. ":" .. tostring(port)
+end
+
+local function trimText(s)
+    return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function parseShortcutFile(file)
+    local data = util.readFromFile(file, "rb")
+    if type(data) == "string" then
+        data = data:gsub("^\239\187\191", ""):gsub("\r", "")
+        local lines = {}
+        for line in (data .. "\n"):gmatch("(.-)\n") do
+            local text = trimText(line)
+            if text ~= "" then
+                lines[#lines + 1] = text
+            end
+        end
+        if #lines > 0 then
+            local spec = {}
+            local matched = false
+            for _, line in ipairs(lines) do
+                local k, v = line:match("^([^=]+)=(.*)$")
+                if k then
+                    local key = trimText(k):lower()
+                    local val = trimText(v)
+                    if val ~= "" then
+                        if key == "server" then
+                            spec.server = val
+                            matched = true
+                        elseif key == "url" then
+                            spec.url = val
+                            matched = true
+                        elseif key == "title" then
+                            spec.title = val
+                            matched = true
+                        end
+                    end
+                end
+            end
+            if matched then
+                return { server = spec.server, url = spec.url, title = spec.title }
+            end
+            local first = lines[1]
+            if first:match("^https?://") then
+                return { url = first }
+            end
+            return { server = first }
+        end
+    end
+    local name = file:match("([^/\\]+)$") or tostring(file)
+    name = name:gsub("%.[Oo][Pp][Dd][Ss][Cc][Oo][Mm][Ii][Cc]$", "")
+    return { basename = name, empty = true }
+end
+
+local function resolveShortcutServer(servers, spec)
+    if type(servers) ~= "table" or type(spec) ~= "table" then return nil end
+    if spec.server and spec.server ~= "" then
+        for _, s in ipairs(servers) do
+            if s.title == spec.server then return s end
+        end
+        local lower = spec.server:lower()
+        for _, s in ipairs(servers) do
+            if type(s.title) == "string" and s.title:lower() == lower then return s end
+        end
+    end
+    if spec.url and spec.url ~= "" then
+        for _, s in ipairs(servers) do
+            if s.url == spec.url then return s end
+        end
+        local best, best_len = nil, 0
+        for _, s in ipairs(servers) do
+            if type(s.url) == "string" and s.url ~= "" then
+                local base = s.url:gsub("/+$", "")
+                if base ~= "" and spec.url:sub(1, #base) == base then
+                    local nxt = spec.url:sub(#base + 1, #base + 1)
+                    if (nxt == "" or nxt == "/" or nxt == "?") and #base > best_len then
+                        best, best_len = s, #base
+                    end
+                end
+            end
+        end
+        if best then return best end
+        local origin = urlOrigin(spec.url)
+        if origin then
+            for _, s in ipairs(servers) do
+                if urlOrigin(s.url) == origin then return s end
+            end
+        end
+    end
+    if spec.empty and spec.basename and spec.basename ~= "" then
+        for _, s in ipairs(servers) do
+            if s.title == spec.basename then return s end
+        end
+        local lower = spec.basename:lower()
+        for _, s in ipairs(servers) do
+            if type(s.title) == "string" and s.title:lower() == lower then return s end
+        end
+    end
+    return nil
+end
+
+local function parseFeedBody(feed)
+    if type(feed) ~= "string" then return nil end
+    feed = feed:gsub("^\239\187\191", ""):match("^%s*(.*)$")
+    local start = feed and feed:sub(1, 1)
+    if start == "<" then -- OPDS 1.x
+        return OPDSParser:parse(feed)
+    elseif start == "{" then -- OPDS 2.0
+        local JSON = require("json")
+        local ret, result = pcall(JSON.decode, feed)
+        if ret then
+            result.is_opds2 = true
+            return result
+        end
+    end
+end
+
 -- logger.info is not printf. It walks its varargs, tostrings each one and joins
 -- them with a space (frontend/logger.lua:71-90), so a format string handed to it
 -- arrives in the log verbatim with its placeholders intact and the values
@@ -96,6 +247,12 @@ local function get_value(value)
 end
 
 function OPDSBrowser:init()
+    if self._refresh_worker then
+        self._refresh_worker:cancel()
+    end
+    self._nav_seq = (self._nav_seq or 0) + 1
+    self._stale_catalogs = {}
+    self._watched_catalogs = nil
     self.item_table = self:genItemTableFromRoot()
     self.catalog_title = nil
     self.title_bar_left_icon = "appbar.menu"
@@ -104,6 +261,14 @@ function OPDSBrowser:init()
     end
     self.facet_groups = nil -- Initialize facet groups storage
     Menu.init(self) -- call parent's init()
+end
+
+function OPDSBrowser:onCloseWidget()
+    if self._refresh_worker then
+        self._refresh_worker:close()
+        self._refresh_worker = nil
+    end
+    return Menu.onCloseWidget(self)
 end
 
 function OPDSBrowser:showOPDSMenu()
@@ -171,30 +336,88 @@ function OPDSBrowser:showOPDSMenu()
     UIManager:show(dialog)
 end
 
+function OPDSBrowser:openShortcut(file)
+    local spec = parseShortcutFile(file)
+    local matched = resolveShortcutServer(self.servers, spec)
+    if spec.empty and not matched then return end
+    local target_url = spec.url or (matched and matched.url)
+    if not target_url then
+        Notification:notify(L("Catalog not found: ", "未找到书库：") .. tostring(spec.server or ""))
+        return
+    end
+    self.root_catalog_title = (matched and matched.title) or spec.title or spec.server or target_url
+    self.root_catalog_username = matched and matched.username or nil
+    self.root_catalog_password = matched and matched.password or nil
+    self.root_catalog_raw_names = matched and matched.raw_names or nil
+    self.catalog_title = spec.title or (matched and matched.title) or spec.server or target_url
+    if target_url:match("%%s") then
+        NetworkMgr:runWhenConnected(function()
+            self:searchCatalog(target_url)
+        end)
+    else
+        NetworkMgr:runWhenConnected(function()
+            self:updateCatalog(target_url, false, isHistoryUrl(target_url))
+        end)
+    end
+end
+
 function OPDSBrowser:showCatalogMenu()
-    local catalog_url = self.paths[#self.paths].url
+    local current_path = self.paths and self.paths[#self.paths]
+    if not current_path or not current_path.url then return end
+    local catalog_url = current_path.url
     local dialog
-    local buttons = {
-        {{
-            text = "\u{f067} " .. _("Add catalog"), -- 'plus' sign
+    local top = {
+        {
+            icon = "cre.render.reload",
+            no_vertical_sep = true,
+            callback = function()
+                UIManager:close(dialog)
+                NetworkMgr:runWhenConnected(function()
+                    self:updateCatalog(catalog_url, true, true)
+                end)
+            end,
+        },
+        {
+            icon = "plus",
+            no_vertical_sep = true,
             callback = function()
                 UIManager:close(dialog)
                 self:addSubCatalog(catalog_url)
             end,
-            align = "left",
-        }},
+        },
+        {
+            icon = "bookmark",
+            no_vertical_sep = true,
+            callback = function()
+                UIManager:close(dialog)
+                local root_title = self.root_catalog_title
+                local sub_title = current_path.title or self.catalog_title
+                local default_name
+                if root_title and root_title ~= "" and sub_title and sub_title ~= "" and root_title ~= sub_title then
+                    default_name = root_title .. " - " .. sub_title
+                else
+                    default_name = sub_title or root_title
+                end
+                self:createShortcut({
+                    server = self.root_catalog_title,
+                    url = catalog_url,
+                    title = sub_title,
+                    default_name = default_name,
+                })
+            end,
+        },
     }
     if self.search_url then
-        table.insert(buttons, {}) -- separator
-        table.insert(buttons, {{
-            text = "\u{f002} " .. _("Search"), -- 'magnifying glass' sign
+        table.insert(top, {
+            icon = "appbar.search",
+            no_vertical_sep = true,
             callback = function()
                 UIManager:close(dialog)
                 self:searchCatalog(self.search_url)
             end,
-            align = "left",
-        }})
+        })
     end
+    local buttons = { top }
     if self.facet_groups then
         table.insert(buttons, {}) -- separator
         for group_name, links in ffiUtil.orderedPairs(self.facet_groups) do
@@ -383,6 +606,86 @@ function OPDSBrowser:addSubCatalog(item_url)
     dialog:onShowKeyboard()
 end
 
+function OPDSBrowser:createShortcut(spec)
+    spec = spec or {}
+    local fc = self._manager and self._manager.ui and self._manager.ui.file_chooser
+    local dir = (fc and fc.path) or G_reader_settings:readSetting("home_dir")
+    if not dir or dir == "" then
+        Notification:notify(L("Shortcut folder not found", "未找到快捷方式目录"))
+        return
+    end
+    local function sanitize(name)
+        name = tostring(name or ""):gsub('[\\/:*?"<>|%c]', "_")
+        return (name:gsub("^%s+", ""):gsub("%s+$", ""):gsub("^%.+", ""):gsub("%.+$", ""))
+    end
+    local default_name = sanitize(spec.default_name or spec.title or spec.server)
+    local dialog
+    local function writeShortcut(content, filepath, filename)
+        if util.writeToFile(content, filepath, true, false, true) then
+            if fc and fc.refreshPath then fc:refreshPath() end
+            Notification:notify(L("Shortcut saved: ", "已创建快捷方式：") .. filename)
+        else
+            Notification:notify(L("Failed to save shortcut", "创建快捷方式失败"))
+        end
+    end
+    dialog = InputDialog:new{
+        title = L("Create shortcut", "创建快捷方式"),
+        input = default_name,
+        buttons = {
+            {
+                {
+                    text = L("Cancel", "取消"),
+                    id = "close",
+                    callback = function()
+                        UIManager:close(dialog)
+                    end,
+                },
+                {
+                    text = L("Save", "保存"),
+                    is_enter_default = true,
+                    callback = function()
+                        local name = trimText(dialog:getInputText()):gsub("%.[Oo][Pp][Dd][Ss][Cc][Oo][Mm][Ii][Cc]$", "")
+                        local clean = sanitize(name)
+                        if clean == "" then return end
+                        UIManager:close(dialog)
+                        local filename = clean .. ".opdscomic"
+                        local filepath = dir:gsub("/+$", "") .. "/" .. filename
+                        local function strip(v)
+                            return tostring(v or ""):gsub("[\r\n]", "")
+                        end
+                        local content
+                        if spec.url and spec.url ~= "" then
+                            local lines = {}
+                            local server = strip(spec.server)
+                            local title = strip(spec.title)
+                            if server ~= "" then lines[#lines + 1] = "server=" .. server end
+                            lines[#lines + 1] = "url=" .. strip(spec.url)
+                            if title ~= "" then lines[#lines + 1] = "title=" .. title end
+                            content = table.concat(lines, "\n") .. "\n"
+                        else
+                            content = "server=" .. strip(spec.server) .. "\n"
+                        end
+                        local function doWrite()
+                            writeShortcut(content, filepath, filename)
+                        end
+                        if lfs.attributes(filepath) then
+                            UIManager:show(ConfirmBox:new{
+                                text = L("Overwrite existing shortcut?\n", "覆盖已有快捷方式？\n") .. filename,
+                                ok_text = L("Overwrite", "覆盖"),
+                                ok_callback = doWrite,
+                            })
+                        else
+                            doWrite()
+                        end
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
 -- Saves catalog properties from input dialog
 function OPDSBrowser:editCatalogFromInput(fields, item, no_refresh)
     local new_server = {
@@ -485,11 +788,11 @@ function OPDSBrowser:fetchFeed(item_url, headers_only, cached, quiet)
 end
 
 -- Parses feed to catalog
-function OPDSBrowser:parseFeed(item_url, quiet)
+function OPDSBrowser:parseFeed(item_url, quiet, no_cache)
     -- Credentials partition the cache without appearing in its diagnostic logs.
     local key = item_url .. "\0" .. (self.root_catalog_username or "")
         .. "\0" .. (self.root_catalog_password or "")
-    local cached = CatalogCache:check(key)
+    local cached = not no_cache and CatalogCache:check(key) or nil
     local feed, headers, code = self:fetchFeed(item_url, false, cached, quiet)
     if feed and headers and #feed + #key + 256 <= 8 * 1024 * 1024 then
         CatalogCache:insert(key, {
@@ -499,18 +802,7 @@ function OPDSBrowser:parseFeed(item_url, quiet)
                 or (code == 304 and cached and cached.last_modified or nil),
         }, #feed + #key + 256)
     end
-    if feed then feed = feed:gsub("^\239\187\191", ""):match("^%s*(.*)$") end
-    local start = feed and feed:sub(1, 1)
-    if start == "<" then -- OPDS 1.x
-        return OPDSParser:parse(feed)
-    elseif start == "{" then -- OPDS 2.0
-        local JSON = require("json")
-        local ret, result = pcall(JSON.decode, feed)
-        if ret then
-            result.is_opds2 = true
-            return result
-        end
-    end
+    return parseFeedBody(feed)
 end
 
 function OPDSBrowser:getServerFileName(item_url, filetype)
@@ -565,8 +857,8 @@ function OPDSBrowser:getSearchTemplate(osd_url)
 end
 
 -- Generates menu items from the fetched list of catalog entries
-function OPDSBrowser:genItemTableFromURL(item_url)
-    local ok, catalog = pcall(self.parseFeed, self, item_url)
+function OPDSBrowser:genItemTableFromURL(item_url, no_cache)
+    local ok, catalog = pcall(self.parseFeed, self, item_url, false, no_cache)
     if not ok then
         logger.info("Cannot get catalog info from", item_url, catalog)
         UIManager:show(InfoMessage:new{
@@ -947,6 +1239,44 @@ function OPDSBrowser:genItemTableFromCatalog(catalog, item_url)
         item.title = title
         item.author = author
         item.content = entry.content or entry.summary
+        if not item.mandatory then
+            local p, tot
+            if type(item.content) == "string" then
+                local ps, ts = item.content:match("Progress:%s*(%d+)%s+of%s+(%d+)")
+                p, tot = tonumber(ps), tonumber(ts)
+            end
+            if p and tot and tot > 0 then
+                if p >= tot then
+                    item.mandatory = "\u{2713}"
+                    item.mandatory_dim = true
+                else
+                    item.mandatory = string.format("%d/%d", p, tot)
+                    item.mandatory_dim = (p == 0)
+                end
+            else
+                local acq
+                for _, a in ipairs(item.acquisitions or {}) do
+                    if a.count then
+                        acq = a
+                        break
+                    end
+                end
+                if acq then
+                    if acq.last_read and acq.last_read >= acq.count then
+                        item.mandatory = "\u{2713}"
+                        item.mandatory_dim = true
+                    elseif acq.last_read and acq.last_read > 0 then
+                        item.mandatory = string.format("%d/%d", acq.last_read, acq.count)
+                    else
+                        item.mandatory = tostring(acq.count)
+                        item.mandatory_dim = true
+                    end
+                elseif type(title) == "string" and title:sub(1, 3) == "\226\156\133" then
+                    item.mandatory = "\u{2713}"
+                    item.mandatory_dim = true
+                end
+            end
+        end
         table.insert(item_table, item)
     end
 
@@ -956,28 +1286,35 @@ function OPDSBrowser:genItemTableFromCatalog(catalog, item_url)
 end
 
 -- Requests and shows updated list of catalog entries
-function OPDSBrowser:updateCatalog(item_url, paths_updated)
-    local menu_table = self:genItemTableFromURL(item_url)
+function OPDSBrowser:updateCatalog(item_url, paths_updated, no_cache, restore_page)
+    if self._refresh_worker then
+        self._refresh_worker:cancel()
+    end
+    self._nav_seq = (self._nav_seq or 0) + 1
+    local fresh = no_cache or (self._stale_catalogs and self._stale_catalogs[item_url]) or false
+    local menu_table = self:genItemTableFromURL(item_url, fresh)
     if #menu_table > 0 or self.facet_groups or self.search_url then
+        if self._stale_catalogs then
+            self._stale_catalogs[item_url] = nil
+        end
         if not paths_updated then
+            if #self.paths > 0 then
+                self.paths[#self.paths].page = self.page
+            end
             table.insert(self.paths, {
                 url   = item_url,
                 title = self.catalog_title,
             })
         end
-        self:switchItemTable(self.catalog_title, menu_table)
+        local itemnumber
+        if #menu_table > 0 and restore_page and restore_page > 1 and not (fresh and isHistoryUrl(item_url)) then
+            itemnumber = (restore_page - 1) * (self.perpage or 10) + 1
+        end
+        self:switchItemTable(self.catalog_title, menu_table, itemnumber)
 
-        -- Set appropriate title bar icon based on content
-        if self.facet_groups or self.search_url then
-            self:setTitleBarLeftIcon("appbar.menu")
-            self.onLeftButtonTap = function()
-                self:showCatalogMenu()
-            end
-        else
-            self:setTitleBarLeftIcon("plus")
-            self.onLeftButtonTap = function()
-                self:addSubCatalog(item_url)
-            end
+        self:setTitleBarLeftIcon("appbar.menu")
+        self.onLeftButtonTap = function()
+            self:showCatalogMenu()
         end
 
         if self.page_num <= 1 then
@@ -987,8 +1324,160 @@ function OPDSBrowser:updateCatalog(item_url, paths_updated)
     end
 end
 
+function OPDSBrowser:markCatalogsStale(extra_url)
+    self._stale_catalogs = self._stale_catalogs or {}
+    if type(self.paths) == "table" then
+        for _, p in ipairs(self.paths) do
+            if p and p.url then
+                self._stale_catalogs[p.url] = true
+            end
+        end
+    end
+    if extra_url then
+        self._stale_catalogs[extra_url] = true
+        if self._watched_catalogs then
+            self._watched_catalogs[extra_url] = true
+        end
+    end
+end
+
+function OPDSBrowser:makeStreamCloseCallback()
+    self:markCatalogsStale()
+    local watched = {}
+    if type(self.paths) == "table" then
+        for _, p in ipairs(self.paths) do
+            if p and p.url then watched[p.url] = true end
+        end
+    end
+    self._watched_catalogs = watched
+    self._reading_gen = (self._reading_gen or 0) + 1
+    local gen = self._reading_gen
+    return function()
+        self:refreshAfterReading(gen, watched)
+    end
+end
+
+function OPDSBrowser:applyRefreshedFeed(item_url, feed, timing)
+    local key = item_url .. "\0" .. (self.root_catalog_username or "")
+        .. "\0" .. (self.root_catalog_password or "")
+    if #feed + #key + 256 <= 8 * 1024 * 1024 then
+        CatalogCache:insert(key, { feed = feed }, #feed + #key + 256)
+    end
+    local catalog = parseFeedBody(feed)
+    if not catalog then return false end
+
+    local old_title, old_facets, old_search = self.catalog_title, self.facet_groups, self.search_url
+    local gen_ok, menu_table
+    if catalog.is_opds2 then
+        gen_ok, menu_table = pcall(self.genItemTableFromCatalog2, self, catalog, item_url)
+    else
+        gen_ok, menu_table = pcall(self.genItemTableFromCatalog, self, catalog, item_url)
+    end
+    if not gen_ok or not menu_table or (#menu_table == 0 and not self.facet_groups and not self.search_url) then
+        self.catalog_title, self.facet_groups, self.search_url = old_title, old_facets, old_search
+        return false
+    end
+
+    if self._stale_catalogs then
+        self._stale_catalogs[item_url] = nil
+    end
+    local itemnumber
+    if not isHistoryUrl(item_url) and (self.page or 1) > 1 then
+        itemnumber = (self.page - 1) * (self.perpage or 10) + 1
+    end
+    self:switchItemTable(self.catalog_title, menu_table, itemnumber)
+
+    self:setTitleBarLeftIcon("appbar.menu")
+    self.onLeftButtonTap = function()
+        self:showCatalogMenu()
+    end
+    logger.info(string.format("OPDS: refreshed catalog %s (%d item(s)) in %d ms",
+        item_url, #menu_table, timing and timing.total_ms or 0))
+    return true
+end
+
+function OPDSBrowser:refreshAfterReading(gen, watched)
+    if gen ~= self._reading_gen then return end
+    if not UIManager:isWidgetShown(self) or UIManager:getTopmostVisibleWidget() ~= self then return end
+    local current = self.paths and self.paths[#self.paths]
+    local expected_url = current and current.url
+    if not expected_url then return end
+    if not ((watched and watched[expected_url])
+            or (self._stale_catalogs and self._stale_catalogs[expected_url])) then
+        return
+    end
+    if not NetworkMgr:isConnected() then return end
+
+    local expected_seq = self._nav_seq or 0
+    local username = self.root_catalog_username
+    local password = self.root_catalog_password
+    local accept = self.opds20_feed
+    local Worker = require("opdsforcomic_worker")
+    if not self._refresh_worker or self._refresh_worker.closed then
+        self._refresh_worker = Worker:new{
+            now = browserNow,
+            timeout = 15,
+            max_bytes = 8 * 1024 * 1024,
+        }
+    else
+        self._refresh_worker:cancel()
+    end
+    local function canApply()
+        if gen ~= self._reading_gen or (self._nav_seq or 0) ~= expected_seq then return false end
+        if not UIManager:isWidgetShown(self) or UIManager:getTopmostVisibleWidget() ~= self then return false end
+        local cur = self.paths and self.paths[#self.paths]
+        return cur and cur.url == expected_url
+    end
+    local launched, reason = self._refresh_worker:start(0, function()
+        if not require("ui/network/manager"):isConnected() then return nil, "offline" end
+        local sink = {}
+        socketutil:set_timeout(FEED_BLOCK_TIMEOUT, 12)
+        local ok, result, code = pcall(http.request, {
+            url      = expected_url,
+            method   = "GET",
+            headers  = {
+                ["Accept-Encoding"] = "identity",
+                ["Accept"] = accept,
+            },
+            sink     = socketutil.table_sink(sink),
+            user     = username,
+            password = password,
+        })
+        socketutil:reset_timeout()
+        if ok and result and code == 200 then
+            local xml = table.concat(sink)
+            if xml ~= "" then return xml end
+            return nil, "empty feed"
+        end
+        return nil, tostring(code or result or "request failed")
+    end, function(feed, err, timing)
+        if not feed then
+            logger.dbg(string.format("OPDS: background refresh skipped for %s: %s",
+                expected_url, tostring(err)))
+            return
+        end
+        if not canApply() then return end
+        self:applyRefreshedFeed(expected_url, feed, timing)
+    end)
+    if not launched then
+        if reason == "unsupported" then
+            local ok, feed = pcall(self.fetchFeed, self, expected_url, false, nil, true)
+            if ok and feed and canApply() then
+                self:applyRefreshedFeed(expected_url, feed)
+            end
+        else
+            logger.dbg(string.format("OPDS: background refresh not started for %s: %s",
+                expected_url, tostring(reason)))
+        end
+    end
+end
+
 -- Requests and adds more catalog entries to fill out the page
 function OPDSBrowser:appendCatalog(item_url)
+    if self._refresh_worker then
+        self._refresh_worker:cancel()
+    end
+    self._nav_seq = (self._nav_seq or 0) + 1
     local menu_table = self:genItemTableFromURL(item_url)
     if #menu_table > 0 then
         for __, item in ipairs(menu_table) do
@@ -1057,6 +1546,9 @@ function OPDSBrowser:showDownloads(item)
                         -- @translators "Stream" here refers to being able to read documents from an OPDS server without downloading them completely, on a page by page basis.
                         text = "\u{23EE} " .. _("Page stream"), -- prepend BLACK LEFT-POINTING DOUBLE TRIANGLE WITH BAR
                         callback = function()
+                            if self.makeStreamCloseCallback then
+                                OPDSPSE._next_on_close = self:makeStreamCloseCallback()
+                            end
                             OPDSPSE:streamPages(acquisition.href, acquisition.count, false, self.root_catalog_username, self.root_catalog_password)
                             UIManager:close(self.download_dialog)
                         end,
@@ -1065,6 +1557,9 @@ function OPDSBrowser:showDownloads(item)
                         -- @translators "Stream" here refers to being able to read documents from an OPDS server without downloading them completely, on a page by page basis.
                         text = _("Stream from page") .. " \u{23E9}", -- append BLACK RIGHT-POINTING DOUBLE TRIANGLE
                         callback = function()
+                            if self.makeStreamCloseCallback then
+                                OPDSPSE._next_on_close = self:makeStreamCloseCallback()
+                            end
                             OPDSPSE:streamPages(acquisition.href, acquisition.count, true, self.root_catalog_username, self.root_catalog_password)
                             UIManager:close(self.download_dialog)
                         end,
@@ -1078,6 +1573,9 @@ function OPDSBrowser:showDownloads(item)
                         -- @translators "Stream" here refers to being able to read documents from an OPDS server without downloading them completely, on a page by page basis.
                         text = "\u{25B6} " .. _("Resume stream from page") .. " " .. acquisition.last_read, -- prepend BLACK RIGHT-POINTING TRIANGLE
                         callback = function()
+                            if self.makeStreamCloseCallback then
+                                OPDSPSE._next_on_close = self:makeStreamCloseCallback()
+                            end
                             OPDSPSE:streamPages(acquisition.href, acquisition.count, false, self.root_catalog_username, self.root_catalog_password, acquisition.last_read)
                             UIManager:close(self.download_dialog)
                         end,
@@ -1397,8 +1895,10 @@ function OPDSBrowser.isSuwayomiChapterEntry(item)
 end
 
 function OPDSBrowser:openSuwayomiChapter(item)
+    local open_opts = self._next_chapter_opts
+    self._next_chapter_opts = nil
     NetworkMgr:runWhenConnected(function()
-        local ok, catalog = pcall(self.parseFeed, self, item.url, true)
+        local ok, catalog = pcall(self.parseFeed, self, item.url, true, true)
         if not ok or not catalog then
             logger.info(string.format(
                 "Suwayomi chapter: metadata feed failed, falling back to %s", item.url))
@@ -1417,37 +1917,28 @@ function OPDSBrowser:openSuwayomiChapter(item)
             end
         end
         if acq and acq.count then
-            -- Where to resume. The metadata feed's stream link carries
-            -- pse:lastRead, which genItemTableFromCatalog() already turned into
-            -- acq.last_read; that is the authoritative source and the server emits
-            -- it *only* when there is progress ("Progress: 0" chapters carry
-            -- pse:lastReadDate but no pse:lastRead, so it is absent, not zero).
-            -- The History feed's "Progress: N of M" text is the fallback for a feed
-            -- whose stream link drops the attribute. It cannot serve as the primary
-            -- source because the chapter listing has no such text -- reading it
-            -- first would make a chapter-list tap always start at page one.
             local source = "page one"
-            local last_page_read = acq.last_read
-            if last_page_read then
-                source = "pse:lastRead"
+            local last_page_read
+            local choose_page = open_opts and open_opts.choose_page or false
+            if open_opts and (open_opts.from_start or open_opts.choose_page) then
+                source = open_opts.choose_page and "choose page" or "forced page one"
             else
-                last_page_read = self.suwayomiProgressFromItem(item)
-                if last_page_read then source = "history summary" end
+                last_page_read = acq.last_read
+                if last_page_read then
+                    source = "pse:lastRead"
+                else
+                    last_page_read = self.suwayomiProgressFromItem(item)
+                    if last_page_read then source = "history summary" end
+                end
             end
-            -- "index", not "page": this is the catalog's zero-based value and
-            -- streamPages adds one before jumping (and reportProgress subtracts one
-            -- when writing it back). Labelling it a page invites reading
-            -- `resume=20` next to `reported page 21` as an off-by-one bug, which is
-            -- how this exact value was misread once already.
             logger.info(string.format(
                 "Suwayomi chapter: streaming %d pages, resume index=%s (from %s)",
                 acq.count, tostring(last_page_read or 0), source))
-            -- Handed to the reader so it can offer the neighbouring chapters without
-            -- coming back here first. Passed as an argument rather than left on the
-            -- module: the reader is opened once per chapter and a value left behind
-            -- would outlive the chapter it describes. See suwayomiChapterNav.
             local nav = self:suwayomiChapterNav(item)
-            OPDSPSE:streamPages(acq.href, acq.count, false,
+            if self.makeStreamCloseCallback then
+                OPDSPSE._next_on_close = self:makeStreamCloseCallback()
+            end
+            OPDSPSE:streamPages(acq.href, acq.count, choose_page,
                 self.root_catalog_username, self.root_catalog_password, last_page_read, nav)
         else
             -- Feed shape changed; show it as a subcatalog rather than failing.
@@ -1570,6 +2061,9 @@ function OPDSBrowser:suwayomiChapterNav(item)
             -- carries none.
             self.catalog_title = title or self.catalog_title
             self:updateCatalog(series_url)
+            if self.markCatalogsStale then
+                self:markCatalogsStale(series_url)
+            end
         end
     end
 
@@ -1769,7 +2263,85 @@ end
 
 -- Menu action on item long-press (dialog Edit / Delete catalog)
 function OPDSBrowser:onMenuHold(item)
-    if #self.paths > 0 or item.idx == 1 then return true end -- not root list or Downloads item
+    if #self.paths > 0 then
+        if type(item) ~= "table" then return true end
+        local function showDetails()
+            local info = type(item.content) == "string" and util.htmlToPlainTextIfHtml(item.content) or ""
+            local body = item.text or ""
+            if info ~= "" then
+                body = body ~= "" and (body .. "\n\n" .. info) or info
+            end
+            if body == "" then return end
+            UIManager:show(TextViewer:new{
+                title = item.title or item.text or _("Information"),
+                text = body,
+            })
+        end
+        if self.isSuwayomiChapterEntry(item) then
+            local series_base = item.url:match("^(.-)/chapter/%d+/metadata")
+            local query = item.url:match("/chapter/%d+/metadata(.*)$") or ""
+            local series_url = series_base and (series_base .. "/chapters" .. query) or nil
+            local dialog
+            local buttons = {}
+            local row1 = {}
+            if series_url then
+                table.insert(row1, {
+                    icon = "appbar.filebrowser",
+                    no_vertical_sep = true,
+                    callback = function()
+                        UIManager:close(dialog)
+                        NetworkMgr:runWhenConnected(function()
+                            local raw_title = item.title or item.text
+                            local clean_title = type(raw_title) == "string"
+                                and (raw_title:match("^(.-):%s*%d") or raw_title)
+                                or self.catalog_title
+                            self.catalog_title = clean_title
+                            self:updateCatalog(series_url)
+                        end)
+                    end,
+                })
+            end
+            table.insert(row1, {
+                icon = "chevron.first",
+                no_vertical_sep = true,
+                callback = function()
+                    UIManager:close(dialog)
+                    self._next_chapter_opts = { from_start = true }
+                    self:openSuwayomiChapter(item)
+                end,
+            })
+            table.insert(row1, {
+                icon = "appbar.navigation",
+                no_vertical_sep = true,
+                callback = function()
+                    UIManager:close(dialog)
+                    self._next_chapter_opts = { choose_page = true }
+                    self:openSuwayomiChapter(item)
+                end,
+            })
+            table.insert(row1, {
+                icon = "info",
+                no_vertical_sep = true,
+                callback = function()
+                    UIManager:close(dialog)
+                    showDetails()
+                end,
+            })
+            table.insert(buttons, row1)
+            dialog = ButtonDialog:new{
+                title = item.text,
+                title_align = "center",
+                width_factor = 0.78,
+                use_info_style = false,
+                buttons = buttons,
+            }
+            UIManager:show(dialog)
+            return true
+        end
+        showDetails()
+        return true
+    end
+    if item.idx == 1 then return true end -- Downloads item
     local dialog
     dialog = ButtonDialog:new{
         title = item.text,
@@ -1820,6 +2392,15 @@ function OPDSBrowser:onMenuHold(item)
                     end,
                 },
             },
+            {
+                {
+                    text = L("Create shortcut", "创建快捷方式"),
+                    callback = function()
+                        UIManager:close(dialog)
+                        self:createShortcut({ server = item.text, default_name = item.text })
+                    end,
+                },
+            },
         },
     }
     UIManager:show(dialog)
@@ -1828,12 +2409,16 @@ end
 
 -- Menu action on return-arrow tap (go to one-level upper catalog)
 function OPDSBrowser:onReturn()
+    if self._refresh_worker then
+        self._refresh_worker:cancel()
+    end
+    self._nav_seq = (self._nav_seq or 0) + 1
     table.remove(self.paths)
     local path = self.paths[#self.paths]
     if path then
         -- return to last path
         self.catalog_title = path.title
-        self:updateCatalog(path.url, true)
+        self:updateCatalog(path.url, true, nil, path.page)
     else
         -- return to root path, we simply reinit opdsbrowser
         self:init()
