@@ -1,16 +1,72 @@
 -- Bounded decoders for oversized images on monochrome readers. Native APIs
 -- used here contain their own error handling; no longjmp crosses Lua frames.
-local Lowmem = {OUTPUT_BYTES = 8 * 1024 * 1024, WORK_BYTES = 64 * 1024 * 1024}
+
+--- How much larger than the panel a decoded page is kept.
+---
+--- 1.15, and not more, because the headroom is *not* for zooming. The reader
+--- said they hardly ever zoom (2026-11-16), so paying for a 3x margin buys
+--- nothing they use. What the margin does have to cover is auto crop, which
+--- trims 3-7% of the page area (measured `crop 2123x3059 -> 109,31..2123,3027`):
+--- decoding exactly to the panel would leave a cropped page ~4% short and
+--- force an upscale on paint, which is the one way this change could look
+--- worse than what it replaces. 1.15 keeps a 1.1x margin after the worst crop
+--- seen, and still leaves native pixels up to 1.77x on screen for the odd
+--- close look.
+---
+--- The old target was a flat 8 MiB, sized so a 4000x3000 scan (8,386,752 B)
+--- would just fit. The panel on those devices is 1404x1855 = 2.6 MB, so 68 of
+--- 113 pages in the dev.7 log decoded larger than the screen, the worst at
+--- 3.15x, and every page then paid a second shrink before painting (measured
+--- median 158 ms, 71 pages).
+---
+--- Cost: zooming past ~1.77x now interpolates instead of showing real pixels.
+--- Raise PANEL_ZOOM to 1.3-2.0 if that turns out to matter; scale time is
+--- output-bound, so it grows roughly with the square of this number.
+local PANEL_ZOOM = 1.15
+
+--- The decode target, in greyscale bytes (one byte is one pixel).
+---
+--- Read from the panel rather than hard-coded: the same build ships to readers
+--- with different screens, and getRawSize is orientation-independent, so the
+--- budget does not change when the reader rotates.
+local function panelBudget()
+    local ok, size = pcall(function()
+        return require("device").screen:getSize()
+    end)
+    if ok and size and size.w and size.h and size.w > 0 and size.h > 0 then
+        local pixels = size.w * size.h * PANEL_ZOOM * PANEL_ZOOM
+        -- Never let a tiny panel budget *less* than a phone-sized page, and
+        -- never let an odd screen ask for more than the old flat cap.
+        return math.max(2 * 1024 * 1024, math.min(math.floor(pixels), 8 * 1024 * 1024))
+    end
+    -- No device (unit tests, bare lupa): keep the old behaviour rather than
+    -- guessing, so the numeric tests stay meaningful.
+    return 8 * 1024 * 1024
+end
+
+local Lowmem = {OUTPUT_BYTES = panelBudget(), WORK_BYTES = 64 * 1024 * 1024}
+Lowmem.PANEL_ZOOM = PANEL_ZOOM
 local png_api, jpeg_api
 
+--- Reduction factor below which the resize uses Leptonica's area-average map.
+--- Above it a bilinear pass is several times faster and keeps the line art of
+--- a mild reduction well enough. See the call site in decodePng.
+local AREA_MAP_BELOW = 0.55
+Lowmem.AREA_MAP_BELOW = AREA_MAP_BELOW
+
 function Lowmem.targetSize(w, h, channels)
-    local ratio = math.min(1, math.sqrt(Lowmem.OUTPUT_BYTES / (w * h * channels)))
+    -- OUTPUT_BYTES is a *pixel* budget, counted in greyscale bytes. The ratio
+    -- therefore ignores channels on purpose: an RGBA sheet costs 4x the memory
+    -- but should keep the same pixel count. Dividing by channels here (as this
+    -- did before) shrank an alpha PNG to a quarter of a grey page's pixels at
+    -- the same budget, which is not what the budget is asking for.
+    local ratio = math.min(1, math.sqrt(Lowmem.OUTPUT_BYTES / (w * h)))
     local tw, th = math.max(1, math.floor(w * ratio)), math.max(1, math.floor(h * ratio))
     -- Clamping a very thin image's short side to one pixel can exceed the
     -- area budget; constrain its long side after that rounding.
-    if tw * th * channels > Lowmem.OUTPUT_BYTES then
-        if tw < th then th = math.floor(Lowmem.OUTPUT_BYTES / channels / tw)
-        else tw = math.floor(Lowmem.OUTPUT_BYTES / channels / th) end
+    if tw * th > Lowmem.OUTPUT_BYTES then
+        if tw < th then th = math.floor(Lowmem.OUTPUT_BYTES / tw)
+        else tw = math.floor(Lowmem.OUTPUT_BYTES / th) end
     end
     return tw, th
 end
@@ -22,6 +78,21 @@ end
 local function errorResult(err)
     local kind, detail = require("opdsforcomic_image").errorKind(err)
     return nil, kind, detail
+end
+
+-- Peak resident set in KiB, straight from procfs. Only the oversized path asks:
+-- how close a 21.8 Mpx inflate comes to the ceiling is what decides whether a
+-- background decode could ever hold the same sheet in the parent process.
+local function peakRssKb()
+    local file = io.open("/proc/self/status", "r")
+    if not file then return 0 end
+    local hwm = 0
+    for line in file:lines() do
+        local value = line:match("^VmHWM:%s*(%d+)")
+        if value then hwm = tonumber(value) or 0; break end
+    end
+    file:close()
+    return hwm
 end
 
 local function pngBackend()
@@ -69,6 +140,10 @@ function Lowmem.decodePNG(data, log)
     local alpha_source, alpha_scaled = ffi.new("PIX*[1]"), ffi.new("PIX*[1]")
     local output
     local ok, err = pcall(function()
+        -- Timestamps come from the same clock the page-turn instrumentation
+        -- uses, but stay a function-local so no module upvalue grows (the
+        -- 60-upvalue ceiling is real and silent when exceeded).
+        local clock = require("ffi/util").getTimestamp
         if P.png_image_begin_read_from_memory(state, data, #data) == 0 then
             fail("decode", ffi.string(state.message))
         end
@@ -85,11 +160,19 @@ function Lowmem.decodePNG(data, log)
         if source[0] == nil then fail("memory", "cannot allocate PNG pixel buffer") end
         if alpha then L.pixSetSpp(source[0], 4) end
         state.format = alpha and 3 or 0 -- straight sRGB RGBA, or sRGB grayscale
+        -- libpng inflates the whole sheet to source pixels; the matching
+        -- resample below is charged separately so the two costs stay visible.
+        local inflate_started = clock()
         if P.png_image_finish_read(state, nil, L.pixGetData(source[0]), stride, nil) == 0 then
             local detail = ffi.string(state.message)
             local kind = require("opdsforcomic_image").errorKind(detail)
             fail(kind == "memory" and kind or "decode", detail)
         end
+        local inflate_ms = math.floor((clock() - inflate_started) * 1000)
+        -- Alpha premultiplication and the in-place endian swap are O(source
+        -- pixels) too. Grouped as one "prep" figure so a slow pass here cannot
+        -- hide inside a field named for a different stage.
+        local prep_started = clock()
         if alpha then
             -- libpng's optimized associated-alpha mode mixes linear-light and
             -- sRGB samples. BB instead needs ordinary sRGB byte premultiplication.
@@ -105,16 +188,31 @@ function Lowmem.decodePNG(data, log)
         end
         local tw, th = Lowmem.targetSize(w, h, channels)
         local sx, sy = tw / w, th / h
+        local filter
         local function resize(pix, is_gray)
             -- The generic scaler copies even plain 8bpp input. Calling the
             -- matching filter directly avoids another full grayscale sheet.
-            if math.max(sx, sy) < 0.7 then return L.pixScaleAreaMap(pix, sx, sy) end
+            --
+            -- Area averaging is the only filter in the set that pre-filters,
+            -- and it is also by far the slowest: a 5474x3980 sheet measured
+            -- 1764 ms at 0.62 on the device, which is 62% of the whole decode
+            -- and the reason those chapters cost 3.1 s a page. A mild
+            -- reduction like that 0.62 keeps more of the line art with a
+            -- bilinear pass than the wait is worth, so the threshold sits at
+            -- 0.55 instead of 0.7; anything stronger stays on area sampling.
+            if math.max(sx, sy) < AREA_MAP_BELOW then
+                filter = "area"
+                return L.pixScaleAreaMap(pix, sx, sy)
+            end
+            filter = "bilinear"
             if is_gray then return L.pixScaleGrayLI(pix, sx, sy) end
             return L.pixScaleColorLI(pix, sx, sy)
         end
         -- Leptonica's raster uses MSB-first words. Swap in place, with no second
         -- full-size image; pixScale chooses area sampling for strong reductions.
         L.pixEndianByteSwap(source[0])
+        local prep_ms = math.floor((clock() - prep_started) * 1000)
+        local scale_started = clock()
         if alpha then
             -- Leptonica's automatic alpha transfer calls pixScale, which
             -- sharpens alpha even when the outer RGB resize disables it.
@@ -138,6 +236,8 @@ function Lowmem.decodePNG(data, log)
             L.pixSetSpp(scaled[0], 4)
             L.pixDestroy(alpha_scaled)
         end
+        local scale_ms = math.floor((clock() - scale_started) * 1000)
+        local tail_started = clock()
         L.pixEndianByteSwap(scaled[0])
         tw, th = L.pixGetWidth(scaled[0]), L.pixGetHeight(scaled[0])
         local kind = alpha and BB.TYPE_BBRGB32 or BB.TYPE_BB8
@@ -148,8 +248,11 @@ function Lowmem.decodePNG(data, log)
             local p = ffi.cast("unsigned char*", output.data)
             for i = 0, tw * th * 4 - 4, 4 do p[i], p[i + 2] = p[i + 2], p[i] end
         end
-        if log then log("lowmem: PNG %dx%d -> %dx%d, %d bytes%s", w, h, tw, th,
-            output.stride * output.h, alpha and " (alpha retained)" or " (direct gray)") end
+        local tail_ms = math.floor((clock() - tail_started) * 1000)
+        if log then log("lowmem: PNG %dx%d -> %dx%d, %d px of %d budget (inflate %d ms, prep %d ms, scale %d ms %s, tail %d ms, peak %d KB)%s",
+            w, h, tw, th, tw * th, Lowmem.OUTPUT_BYTES, inflate_ms, prep_ms, scale_ms,
+            tostring(filter or "?"), tail_ms,
+            peakRssKb(), alpha and " (alpha retained)" or " (direct gray)") end
     end)
     P.png_image_free(state)
     L.pixDestroy(alpha_scaled)
@@ -189,6 +292,7 @@ function Lowmem.decodeJPEG(data, log)
     local ffi, J, BB = api.ffi, api.J, api.BB
     local handle, output
     local ok, err = pcall(function()
+        local clock = require("ffi/util").getTimestamp
         handle = api.init(J.TJINIT_DECOMPRESS)
         if handle == nil then fail("memory", "cannot allocate JPEG decoder") end
         local function checked(result)
@@ -217,21 +321,36 @@ function Lowmem.decodeJPEG(data, log)
         local count = ffi.new("int[1]")
         local factors, best, best_pixels = J.tj3GetScalingFactors(count), nil, 0
         if factors == nil then fail("backend", "JPEG scaling factors unavailable") end
+        -- Deliberately NOT Lowmem.OUTPUT_BYTES. TurboJPEG can only scale by
+        -- 1, 1/2, 1/4, 1/8 ..., and the panel-derived budget lands *between*
+        -- two of those rungs: for a 6191x4400 sheet the 1/2 rung is 6.8 Mp and
+        -- the 1/4 rung is 1.7 Mp, so budgeting 4.4 Mp would pick 1/4 and hand
+        -- the viewer fewer pixels than the screen has -- it would then be
+        -- upscaled on paint and look worse for a saving that only matters on
+        -- the PNG path (JPEG already decodes at 31 Mp/s, PNG is the 3 s one).
+        -- So JPEG keeps the flat cap and stays on the 1/2 rung.
+        local JPEG_BUDGET = 8 * 1024 * 1024
         local tw, th
         for i = 0, count[0] - 1 do
             local f = factors[i]
             local cw, ch = math.ceil(w * f.num / f.denom), math.ceil(h * f.num / f.denom)
             local pixels = cw * ch
-            if f.num <= f.denom and pixels <= Lowmem.OUTPUT_BYTES and pixels > best_pixels then
+            if f.num <= f.denom and pixels <= JPEG_BUDGET and pixels > best_pixels then
                 best, best_pixels, tw, th = f, pixels, cw, ch
             end
         end
         if not best then fail("budget", "JPEG cannot fit the low-memory output budget") end
         checked(J.tj3SetScalingFactor(handle, best))
         output = BB.new(tw, th, BB.TYPE_BB8)
+        -- TurboJPEG scales while it decompresses, so there is a single block
+        -- here rather than separate inflate/resample stages. Reported anyway so
+        -- the two backends can be compared on the same log line shape.
+        local decode_started = clock()
         checked(J.tj3Decompress8(handle, data, #data, ffi.cast("unsigned char*", output.data),
             output.stride, J.TJPF_GRAY))
-        if log then log("lowmem: JPEG %dx%d -> %dx%d, %d bytes", w, h, tw, th, output.stride * output.h) end
+        local decode_ms = math.floor((clock() - decode_started) * 1000)
+        if log then log("lowmem: JPEG %dx%d -> %dx%d, %d px of %d budget (decode %d ms, peak %d KB)",
+            w, h, tw, th, tw * th, JPEG_BUDGET, decode_ms, peakRssKb()) end
     end)
     if handle ~= nil then J.tj3Destroy(handle) end
     if not ok then

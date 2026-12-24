@@ -11,3 +11,8 @@ desktop.ini
 /opdsforcomic.koplugin/
 /opdsforcomic.koplugin-*.zip
 /opdsforcomic.koplugin.zip
+
+# Local development workspace (ignored, never published)
+/CLAUDE.md
+/.workbuddy/
+/dev/

@@ -1,9 +1,17 @@
 -- Plugin-local image and cache policies; no changes to KOReader globals.
 local Perf = {}
 
+-- What one decoded picture may weigh. A 4000x3000 scan reduces to 3344x2508 of
+-- greyscale = 8,386,752 bytes, so the former 8 MiB (8,388,608) left 1,856
+-- bytes of headroom: it admitted the page but no second one, and the reader
+-- paid a full re-decode every time they turned back (1.0 s, measured on a
+-- Kobo with a 4000x3000 chapter). 10 MiB keeps the arithmetic honest for that
+-- class of page and still stays far below what the 512 MB device can spare.
+local STASH_ENTRY_MAX_BYTES = 10 * 1024 * 1024
+
 function Perf.canStash(bb)
     -- Leave room for the next decode instead of duplicating a huge whole sheet.
-    return bb.stride * bb.h <= 8 * 1024 * 1024
+    return bb.stride * bb.h <= STASH_ENTRY_MAX_BYTES
 end
 
 -- Use the same luminance conversion as Blitbuffer's final grayscale blit.
@@ -31,6 +39,12 @@ end
 
 -- Wrap only this widget. Its source remains full resolution for future zooms;
 -- ImageWidget owns the temporary scaled/rotated buffer, as in its normal path.
+--
+-- The takeover used to be rotated-only, which left the *upright* shrink inside
+-- the stock `_render` (imagewidget.lua, the "scaling by" branch) -- untimed and
+-- unattributable, even though a device log shows 132 of them at a median scale
+-- factor of 0.75. The upright branch is the same takeover with w/h not
+-- swapped; the stock renderer sees scale_factor == 1 and skips its own pass.
 function Perf.prepareWidget(widget, log, now)
     local render = widget._render
     widget._render = function(this)
@@ -39,10 +53,17 @@ function Perf.prepareWidget(widget, log, now)
         local source, requested = this.image, this.scale_factor
         local disposable = this.image_disposable
         local angle = this.rotation_angle or 0
+        local rotated = angle % 180 ~= 0
         local factor, w, h
-        if source and angle % 180 ~= 0 and requested ~= nil then
+        if source and requested ~= nil then
             w, h = source:getWidth(), source:getHeight()
-            factor = requested == 0 and math.min(this.width / h, this.height / w) or requested
+            -- Rotated, the buffer's w/h land on the screen's h/w; scale to fit
+            -- must divide the swapped pair. Upright divides them straight.
+            if rotated then
+                factor = requested == 0 and math.min(this.width / h, this.height / w) or requested
+            else
+                factor = requested == 0 and math.min(this.width / w, this.height / h) or requested
+            end
         end
         local scaled
         if factor and factor > 0 and factor < 1 then
@@ -71,23 +92,58 @@ function Perf.prepareWidget(widget, log, now)
         if scaled then
             this.scale_factor = factor
             this._initial_scale_factor = requested
-            this._img_w, this._img_h = h, w
+            -- The stock renderer only saw the shrunken buffer, so the source
+            -- size it would normally record has to be restored by hand --
+            -- swapped when a rotation is part of this render.
+            if rotated then
+                this._img_w, this._img_h = h, w
+            else
+                this._img_w, this._img_h = w, h
+            end
         end
         log("display: %d ms%s", math.floor((now() - started) * 1000),
-            scaled and " (scale before rotation)" or "")
+            scaled and (rotated and " (scale before rotation)" or " (scale)") or "")
     end
 end
 
--- Decide admission before changing the cache. Only replace pages farther away
--- than the target, so a speculative request cannot displace the current page.
-function Perf.rawAdmission(cache, target, size, current, budget)
+-- Reassemble intact cached halves without allocating copies of either input.
+-- The caller verifies crop/tone compatibility; the output belongs to the viewer.
+function Perf.joinHalves(left, right)
+    if left:getHeight() ~= right:getHeight() or left:getType() ~= right:getType()
+        or left.stride * left.h + right.stride * right.h > STASH_ENTRY_MAX_BYTES then
+        return nil
+    end
+    local out
+    local ok = pcall(function()
+        local w, h = left:getWidth(), left:getHeight()
+        out = require("ffi/blitbuffer").new(w + right:getWidth(), h, left:getType())
+        if not out then return end
+        if not Perf.canStash(out) then out:free(); out = nil; return end
+        out:blitFrom(left, 0, 0, 0, 0, w, h)
+        out:blitFrom(right, w, 0, 0, 0, right:getWidth(), h)
+    end)
+    if not ok then
+        if out then out:free() end
+        return nil
+    end
+    return out
+end
+
+-- Decide admission before changing the cache. Protect the current page and
+-- prefer the reading direction when two candidates are equally near.
+function Perf.rawAdmission(cache, target, size, current, budget, direction)
     if size > budget then return nil end
-    local total, candidates = size, {}
+    local total, entries, candidates = size, 1, {}
     local distance = math.abs(target - current)
     for index, data in pairs(cache) do
         if index ~= target then
             total = total + #data
-            if math.abs(index - current) > distance then
+            entries = entries + 1
+            local farther = math.abs(index - current) > distance
+            local trailing = direction and (target - current) * direction > 0
+                and (index - current) * direction < 0
+                and math.abs(index - current) == distance
+            if index ~= current and (farther or trailing) then
                 candidates[#candidates + 1] = index
             end
         end
@@ -97,26 +153,35 @@ function Perf.rawAdmission(cache, target, size, current, budget)
     for _, index in ipairs(candidates) do
         if total <= budget then break end
         total = total - #cache[index]
+        entries = entries - 1
         evict[#evict + 1] = index
     end
-    return total <= budget and evict or nil
+    -- Only an immediate leading pair gets headroom; never grow the whole window.
+    local pair = direction and target == current + direction and cache[current]
+        and entries == 2 and total <= budget + math.floor(budget / 4)
+    return (total <= budget or pair) and evict or nil
 end
 
 function Perf.prefetchTarget(cache, current, count, ahead, behind, direction, budget, on_disk)
     local bytes, entries = 0, 0
     for _, data in pairs(cache) do bytes, entries = bytes + #data, entries + 1 end
     local estimate = entries > 0 and math.ceil(bytes / entries) or 256 * 1024
+    local blocked
     local function scan(sign, depth)
         for offset = 1, depth do
             local index = current + offset * sign
-            if index >= 0 and index < count and not cache[index] and not on_disk(index)
-                and Perf.rawAdmission(cache, index, estimate, current, budget) then
-                return index
+            if index >= 0 and index < count and not cache[index] and not on_disk(index) then
+                if Perf.rawAdmission(cache, index, estimate, current, budget, direction) then
+                    return index
+                end
+                blocked = blocked or index
             end
         end
     end
-    if direction < 0 then return scan(-1, ahead) or scan(1, behind) end
-    return scan(1, ahead) or scan(-1, behind)
+    local target
+    if direction < 0 then target = scan(-1, ahead) or scan(1, behind)
+    else target = scan(1, ahead) or scan(-1, behind) end
+    return target, not target and blocked or nil
 end
 
 return Perf

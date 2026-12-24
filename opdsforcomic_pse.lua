@@ -31,7 +31,7 @@ This fork keeps pages either side of the current one ready:
   * raw image bytes, evicting pages furthest from the current source page
   * optional disk cache (disabled by default)
   * cancellable subprocess prefetch while the reader is looking at a page
-  * decoded whole pages and halves with a shared 64 MiB stash budget
+  * decoded whole pages and halves with a shared 20 MiB stash budget
 
 ImageViewer owns and frees every buffer handed to it. Stash hits return a
 private copy, so the cached original never becomes a freed viewer buffer.
@@ -60,7 +60,20 @@ local PREFETCH_DEFER_MAX = 20
 --- Memory cache bound, in bytes rather than pages, so a server with large
 --- pages keeps fewer of them instead of quietly eating memory. MIN_PAGES is
 --- the floor that keeps it usable even when a single page is huge.
-local MEM_CACHE_MAX_BYTES = 8 * 1024 * 1024
+--- 9 MiB, not 8: on device a big chapter's two-page look-ahead sat at 7.33 MiB
+--- against an 8.39 MiB target and was refused 229 times in two days, each
+--- refusal turning a prefetch hit into a synchronous ~700 ms download. The
+--- admission path already grants a leading pair 25% of headroom, so the real
+--- ceiling here is ~11.25 MiB; one more MiB stayed well clear of the 200 MB
+--- alarm on the 512 MB device.
+---
+--- 12 MiB since 2026-11-05: the 2026-11-04 log shows the same refusal coming
+--- back on a chapter of 1833x2837 JPEGs at 1.5-2.0 MB each -- four
+--- `prefetch: budget skip` between 6.6 and 9.3 MB cached, and 17 of 23 turns
+--- falling back to the network at 1000-1500 ms a page. Five pages of that size
+--- do not fit in nine; twelve holds them and still leaves the alarm line alone
+--- (measured VmHWM 100.9 MB against 200).
+local MEM_CACHE_MAX_BYTES = 12 * 1024 * 1024
 local MEM_CACHE_MIN_PAGES = 2
 --- Prefetch timeouts, in seconds. Shorter than the ones used for a
 --- user-initiated page turn, to bound speculative network work without killing
@@ -137,12 +150,21 @@ local MAX_DECODE_SCALE = 0
 --- halves -- 10.1 s of a 43-render session spent decoding pictures the reader
 --- had already seen.
 ---
---- Depth is also limited by the shared 16 MiB byte budget and an 8 MiB
+--- Depth is also limited by the shared 20 MiB byte budget and a 10 MiB
 --- per-entry admission limit. Large monochrome PNG/JPEG pages are reduced by
 --- the low-memory decoder before splitting; the cache never retains their
 --- full-resolution buffers. KOReader's memory warning is only an alert, not
 --- an allocation limit, so these budgets must leave room for decode and UI.
+---
+--- Both numbers were 8/16 until 2026-10-22. A 4000x3000 chapter decodes to
+--- 3344x2508 = 8,386,752 bytes, which the 16 MiB total could hold exactly
+--- once: every page turn evicted the one before it, and turning back cost a
+--- 1.0 s re-decode (7 `released decoded cache before allocation` in one
+--- device log, all in that chapter). 20 MiB holds a leading pair of them.
+--- Measured peak on that device was 107 MB against a 200 MB warning line, so
+--- the extra 4 MiB is affordable; the 32/64 that 0.1.6 rejected is not.
 local STASH_DEPTH = 3
+local STASH_TOTAL_MAX_BYTES = 20 * 1024 * 1024
 
 --- Auto page crop, trimming blank margins. Off by default: it costs a grid of
 --- pixel reads per page and it can only ever guess.
@@ -1175,7 +1197,7 @@ function OPDSPSE:trimStash(halves, pages)
             total = total + entry.bb.stride * entry.bb.h
         end
     end
-    while total > 16 * 1024 * 1024 do
+    while total > STASH_TOTAL_MAX_BYTES do
         local half, page = halves[#halves], pages[#pages]
         local list = halves
         if not half or (page and page.used < half.used) then list = pages end
@@ -1279,10 +1301,40 @@ end
 --- doing nothing at all at the ends of the list.
 function OPDSPSE:streamPages(remote_url, count, continue, username, password, last_page_read, chapter_nav)
     local Perf = require("opdsforcomic_perf")
-    local prefetch_state = { direction = 1 }
+    local prefetch_state = { direction = 1, inflight = {} }
+    -- Counts turns so the first one of a chapter can arm the look-ahead with no
+    -- settle delay. A function-level local on purpose: streamPages sits at the
+    -- 60-upvalue ceiling and a new module-level name would not compile.
+    local turns_seen = 0
     local worker = require("opdsforcomic_worker"):new{
         now = now, timeout = PREFETCH_TOTAL_TIMEOUT + 5, max_bytes = MEM_CACHE_MAX_BYTES,
     }
+    -- A second lane for the look-ahead. One request in flight cannot keep three
+    -- pages fed: measured on device, a prefetch spent 322 ms fetching and
+    -- another 240 ms handing the bytes back over the pipe, so at a turn every
+    -- 2.5 s the window stayed a page short and 17 of 23 turns fell back to a
+    -- 1000-1500 ms synchronous download. Two lanes overlap fetch with handoff;
+    -- a third would only queue on the same link.
+    local prefetch_lane_b = require("opdsforcomic_worker"):new{
+        now = now, timeout = PREFETCH_TOTAL_TIMEOUT + 5, max_bytes = MEM_CACHE_MAX_BYTES,
+    }
+    --- The lane a new prefetch may use, or nil when both are busy.
+    local function idleLane()
+        if not worker.job then return worker end
+        if not prefetch_lane_b.job then return prefetch_lane_b end
+        return nil
+    end
+    --- Both lanes, for the callers that mean "stop all speculative work".
+    local function cancelLanes()
+        worker:cancel()
+        prefetch_lane_b:cancel()
+        -- A cancelled job never calls its callback, so its in-flight mark has
+        -- to be dropped here or that page would be skipped as "already on its
+        -- way" for the rest of the chapter.
+        for index in pairs(prefetch_state.inflight) do
+            prefetch_state.inflight[index] = nil
+        end
+    end
     OPDSPSE.progress_queue = OPDSPSE.progress_queue or require("opdsforcomic_worker").Queue:new{
         now = now, timeout = PROGRESS_TOTAL_TIMEOUT + 2, max_bytes = 64, max_pending = 12,
     }
@@ -1308,11 +1360,13 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     -- The token after the label is the whole point, so it changes whenever the
     -- build does. 2026-09-16c shipped as 0.1.2 and is what the 2026-09-25 audit
     -- was taken against; 2026-09-25 is the timeout/breaker/stash round;
-    -- 2026-10-08 is the low-memory and module-split round. The prefetch
+    -- 2026-10-08 is the low-memory and module-split round; 2026-10-20 is the
+    -- dual-page auto-rotation round; 2026-10-22 is the decoded-cache and
+    -- prefetch-chain round; 2026-11-05 is the scale/budget/two-lane round. The prefetch
     -- breaker's own line ("N failures in 60 s") is the other place a
     -- log says which of the two it came from. The label stays "perf-fixes" so
     -- the tooling that slices on it keeps working.
-    log("opening stream: %d pages [perf-fixes 0.1.6]", count)
+    log("opening stream: %d pages [perf-fixes 0.1.7-dev.8]", count)
 
     -- Raw image bytes, keyed by 0-based page index (ImageViewer page numbers
     -- are 1-based, so index == key - 1, as elsewhere in this file).
@@ -1383,6 +1437,12 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     -- top of the viewer. Bounded, so a widget that never goes away cannot park
     -- the chain forever — the next page turn re-arms it anyway.
     local prefetch_deferrals = 0
+    -- When the chain is already due to run, or nil. A page turn re-arms the
+    -- chain, and the old code unscheduled whatever was pending and pushed it
+    -- back by PREFETCH_DELAY every time -- so a reader flipping faster than
+    -- 350 ms never let a single fetch start. Measured on device: 23 turns in
+    -- one chapter, 17 of them back on the network at 640-1400 ms a page.
+    local prefetch_due = nil
     local last_failure_notice = 0
     -- When the recent prefetch failures happened, oldest first, and the time the
     -- chain may run again. The chain already stops on the first failure, but
@@ -1440,11 +1500,20 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     --- chapter. A change of reading direction is handled per entry instead, in
     --- takeStashedHalf: it invalidates the cut, not the buffers. So is a change
     --- of rotation for whole pages, in takeStashedPage.
-    local function dropStash()
-        for i = 1, #stash_entries do stash_entries[i].bb:free() end
-        stash_entries = {}
-        for i = 1, #page_stash do page_stash[i].bb:free() end
-        page_stash = {}
+    ---
+    --- `keep` newest entries per list survive, which the pre-emptive release
+    --- below uses to hold on to the page it just rendered. Not rebinding the
+    --- lists to fresh tables, so the keeps can stay where they are.
+    local function dropStash(keep)
+        keep = keep or 0
+        for i = #stash_entries, keep + 1, -1 do
+            stash_entries[i].bb:free()
+            stash_entries[i] = nil
+        end
+        for i = #page_stash, keep + 1, -1 do
+            page_stash[i].bb:free()
+            page_stash[i] = nil
+        end
     end
 
     --- Keeps one half of a spread for the page turns around this one. The buffer
@@ -1590,6 +1659,29 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         return nil
     end
 
+    -- Intact halves can reconstruct the rotated sheet without another decode.
+    -- Cropped or differently toned halves cannot reproduce the original pixels.
+    local function takeStashedSheet(index)
+        if MAX_DECODE_SCALE ~= 0 or gammaValue() ~= DARKEN_DEFAULT then return nil end
+        local first, second = index * 2 + 1, index * 2 + 2
+        if G_reader_settings:isTrue(AUTOCROP_KEY)
+            and (half_crop_cache[first] ~= false or half_crop_cache[second] ~= false) then
+            return nil
+        end
+        local halves = {}
+        for _, entry in ipairs(stash_entries) do
+            if (entry.key == first or entry.key == second) and entry.rtl == rtlReading() then
+                halves[entry.key] = entry.bb
+            end
+        end
+        local left, right = halves[first], halves[second]
+        if not left or not right then return nil end
+        if rtlReading() then left, right = right, left end
+        local bb = Perf.joinHalves(left, right)
+        if bb then log("page %d: whole sheet reused from intact halves", index) end
+        return bb
+    end
+
     --- Whether a sheet is being cut in two at this moment. Rotation switches
     --- the split off rather than re-pairing anything: a sideways view is a
     --- request to see the whole spread, which is also what the reader gets
@@ -1671,12 +1763,13 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     --- backwards second, so evicting oldest-first would drop exactly the pages
     --- the reader is about to need and keep the ones already behind them.
     --- MIN_PAGES keeps the cache usable even if one page exceeds the byte cap.
-    local function cacheEvict(current)
+    local function cacheEvict(current, direction)
         -- ImageViewer loads the new buffer before updating its current slot.
         -- Foreground loads supply the target; prefetch uses the displayed page.
         if current == nil then
             current = viewer and ((sourceOfSlot(viewer._images_list_cur or 1) or 1) - 1) or 0
         end
+        direction = direction or prefetch_state.direction
         while cache_bytes > MEM_CACHE_MAX_BYTES and cacheCount() > MEM_CACHE_MIN_PAGES do
             -- Distances are measured in 0-based source pages, because that is
             -- what the keys are. The viewer, however, counts display slots --
@@ -1688,7 +1781,8 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
             local worst, worst_dist
             for index, data in pairs(cache) do
                 local dist = math.abs(index - current)
-                if worst == nil or dist > worst_dist then
+                if worst == nil or dist > worst_dist
+                    or dist == worst_dist and (index - current) * direction < (worst - current) * direction then
                     worst, worst_dist = index, dist
                 end
             end
@@ -1699,14 +1793,17 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     end
 
     local function cacheStore(index, data, is_prefetch)
+        local current = viewer and ((sourceOfSlot(viewer._images_list_cur or 1) or 1) - 1) or 0
+        local direction = prefetch_state.direction
         if is_prefetch then
-            local current = viewer and ((sourceOfSlot(viewer._images_list_cur or 1) or 1) - 1) or 0
-            local evict = Perf.rawAdmission(cache, index, #data, current, MEM_CACHE_MAX_BYTES)
+            local evict = Perf.rawAdmission(cache, index, #data, current, MEM_CACHE_MAX_BYTES, direction)
             if not evict then return false end
             for _, old in ipairs(evict) do
                 cache_bytes = cache_bytes - #cache[old]
                 cache[old] = nil
             end
+        elseif index ~= current then
+            direction = index > current and 1 or -1
         end
         local previous = cache[index]
         if previous then
@@ -1714,7 +1811,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         end
         cache[index] = data
         cache_bytes = cache_bytes + #data
-        cacheEvict(not is_prefetch and index or nil)
+        cacheEvict(is_prefetch and current or index, direction)
         return cache[index] ~= nil
     end
 
@@ -1933,7 +2030,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
             return data, "disk"
         end
         -- Foreground misses take priority over speculative network work.
-        worker:cancel()
+        cancelLanes()
         data = fetchPageData(index, is_prefetch)
         if data then
             cacheStore(index, data)
@@ -1949,14 +2046,40 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         local previous = failures[index]
         if previous and now() < previous.retry_at then return nil, false, previous.kind end
         local reclaimed = false
-        local function reclaim()
-            worker:cancel()
-            dropStash()
+        --- `hard` is the failure path: the allocation has already failed, so
+        --- stop everything speculative and hand the whole stash back. The
+        --- pre-emptive path keeps the newest entry and leaves the prefetch
+        --- running, because the prefetch worker is a separate process: killing
+        --- it frees nothing in this one. On device that cancel was paid on
+        --- every turn of a 4000x3000 chapter -- each page decoded to 8.4 MB,
+        --- was classified large, and took the look-ahead down with it while the
+        --- page just rendered, the one a back-turn wants, was thrown away. The
+        --- kept entry is bounded by canStash (10 MiB) and the shared budget
+        --- still trims everything else.
+        local function reclaim(hard)
+            if hard then cancelLanes() end
+            -- One, not two: keeping two halves looked like it would save the
+            -- back-turn, but replayed against the real stash rules it changes
+            -- nothing. A sheet stashes two halves, so keep=1 leaves one before
+            -- the decode and the two new ones top the list up to STASH_DEPTH=3
+            -- -- the pair is already there. keep=2 would push it to four and
+            -- STASH_DEPTH would trim the extra straight back off. Whole-page
+            -- chapters end up identical too: 20 MiB holds two 8.4 MB entries,
+            -- so trimStash drops whatever the extra keep preserved. Measured
+            -- both ways, the surviving sets are byte-for-byte the same, and
+            -- keep=2 only costs 4-8 MB more during the decode. The 12 turns of
+            -- 3.1 s in the dev.6 log were forward turns onto a *new* sheet --
+            -- unavoidable work, not a re-decode; back-turns did hit the stash
+            -- at 12-15 ms.
+            local keep = 0
+            if not hard then keep = 1 end
+            dropStash(keep)
             collectgarbage("collect")
             reclaimed = true
-            log("page %d: released decoded cache before allocation", index)
+            log("page %d: released decoded cache before allocation%s", index,
+                hard and "" or " (kept the newest)")
         end
-        if Image.isLarge(data) then reclaim() end
+        if Image.isLarge(data) then reclaim(false) end
         local function attempt()
             local ok, bb, spread, failure = pcall(renderSlot, data, index, half, rotated,
                 crop_cache, half_crop_cache, stashHalf)
@@ -1967,7 +2090,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         end
         local bb, spread, failure = attempt()
         if not bb and failure == "memory" and not reclaimed then
-            reclaim()
+            reclaim(true)
             bb, spread, failure = attempt()
         end
         if bb then
@@ -2061,6 +2184,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                 -- under dual-page: there the slot is a stitched pair, so neither
                 -- source page on its own is the screen being asked for.
                 bb = takeStashedPage(index)
+                if not bb and rotated and splitOn() then bb = takeStashedSheet(index) end
                 if bb then
                     source = source or "stash"
                     is_spread = false
@@ -2190,9 +2314,37 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
             Perf.prepareWidget(this._image_wg, log, now)
         end,
     }
-    -- The constructor can auto-rotate, changing split slots back to whole pages.
+    -- Rendering the resume slot above taught learnSlots how many screens this
+    -- sheet holds, which can renumber a split chapter's slots: take the number
+    -- again rather than trusting the one computed before the constructor ran.
     initial_slot = firstSlotOfSource(resume_source)
     viewer._images_list_cur = initial_slot
+
+    -- The stock constructor auto-rotates for best fit (imageviewer.lua:163):
+    -- when the buffer it was handed is landscape and the screen is not, it turns
+    -- `rotated` on -- gated on the reader's global
+    -- imageviewer_rotate_auto_for_best_fit preference. That preference belongs
+    -- to the stock image viewer, where a page has no meaning beyond its shape.
+    -- Here it fires exactly on the pages this plugin exists for: a two-page
+    -- scan that is shown whole is landscape by nature, and the stitched pair of
+    -- dual-page mode (see above) is landscape by construction. Measured on
+    -- device: a 2469x1100 sheet came up sideways and filled the screen on every
+    -- entry into that chapter, with neither the split nor the dual-page mode
+    -- switched on.
+    --
+    -- So the claim is taken back unconditionally -- a chapter opens upright, and
+    -- sideways is something the reader asks for with the rotate button (see the
+    -- note above). This is not a lost feature: the same sheet is one button
+    -- press away, and that press is undoable.
+    --
+    -- Cheap to undo as well: the buffer in hand was rendered while `viewer` was
+    -- still nil, so `isRotated()` answered false and it is already upright.
+    -- Clearing the flag therefore matches what is on hand instead of forcing a
+    -- second decode, which is what used to happen through the reload below.
+    if viewer.rotated then
+        log("viewer: constructor wanted this page sideways, opening upright")
+        viewer.rotated = false
+    end
 
     -- Left-handed hold, applied here and not in the constructor: the flip is a
     -- screen-global rotation, so it must be taken down with the viewer, and
@@ -2614,7 +2766,23 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     -- server from being hammered.
     local schedulePrefetch
     local function prefetchNext()
-        if closed or worker.job or prefetch_state.disabled then return end
+        prefetch_due = nil
+        if closed or prefetch_state.disabled then return end
+        local lane = idleLane()
+        if not lane then
+            -- Both lanes in flight is the ordinary steady state while the
+            -- window fills; the chain keeps ticking so a page is launched the
+            -- moment one frees, rather than waiting for the next page turn.
+            -- Reported at most every 2 s, so a long stall cannot fill the log.
+            local t = now()
+            if not prefetch_state.busy_logged or t - prefetch_state.busy_logged > 2 then
+                prefetch_state.busy_logged = t
+                log("prefetch: both lanes busy, chain continues in %d ms",
+                    math.floor(PREFETCH_CHAIN_DELAY * 1000))
+            end
+            schedulePrefetch(PREFETCH_CHAIN_DELAY)
+            return
+        end
         if prefetch_state.memory_until and now() < prefetch_state.memory_until then
             schedulePrefetch(prefetch_state.memory_until - now())
             return
@@ -2664,16 +2832,36 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         end
         -- A page already on disk needs no prefetch: it will load quickly
         -- enough on demand, and re-downloading it would waste the network we
-        -- are trying to spare.
-        local target = Perf.prefetchTarget(cache, base, count, ahead, behind,
+        -- are trying to spare. A page another lane is already fetching is the
+        -- same case with a sharper edge: the cache entry only appears when the
+        -- bytes land, so without the mark both lanes would fetch it.
+        local target, blocked = Perf.prefetchTarget(cache, base, count, ahead, behind,
             prefetch_state.direction, MEM_CACHE_MAX_BYTES,
-            function(index) return diskCacheHas(pageKey(index)) end)
-        if target == nil then return end
-        local launched, launch_reason = worker:start(target, fetchPageData, function(data, reason, timing)
+            function(index)
+                return prefetch_state.inflight[index] or diskCacheHas(pageKey(index))
+            end)
+        if target == nil then
+            local signature = string.format("%d:%d:%d:%s", base, prefetch_state.direction,
+                cache_bytes, tostring(blocked))
+            if blocked and prefetch_state.budget_skip ~= signature then
+                log("prefetch: budget skip page %d at source %d (%d cached bytes, %d target bytes)",
+                    blocked, base, cache_bytes, MEM_CACHE_MAX_BYTES)
+            end
+            prefetch_state.budget_skip = signature
+            return
+        end
+        prefetch_state.budget_skip = nil
+        prefetch_state.inflight[target] = true
+        local launched, launch_reason = lane:start(target, fetchPageData, function(data, reason, timing)
+            prefetch_state.inflight[target] = nil
             if closed then return end
             if data then
                 if not cacheStore(target, data, true) then
-                    log("prefetch: page %d no longer fits, stopping chain", target)
+                    -- The bytes are already paid for; a full memory budget is no
+                    -- reason to make the reader download them a second time.
+                    -- Park them on disk and stop the chain as before.
+                    diskCachePut(pageKey(target), data)
+                    log("prefetch: page %d no longer fits in memory, kept on disk", target)
                     return
                 end
                 diskCachePut(pageKey(target), data)
@@ -2706,6 +2894,8 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
             end
         end)
         if not launched then
+            -- Nothing was started, so no callback will ever clear the mark.
+            prefetch_state.inflight[target] = nil
             if launch_reason == "unsupported" or launch_reason == "closed" then
                 prefetch_state.disabled = true
                 log("prefetch: disabled (%s)", launch_reason)
@@ -2722,13 +2912,31 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                 prefetch_state.progress_flag_logged = true
                 log("prefetch: updateProgress forced to false, page turns stay authoritative")
             end
+            -- Come straight back for the other lane instead of waiting for this
+            -- fetch to finish: that wait is what kept the window one page short.
+            -- The chain ends by itself on the next pass, when the window is
+            -- full (target == nil).
+            schedulePrefetch(PREFETCH_CHAIN_DELAY)
         end
     end
     --- Called with no argument after a page turn (settle first), and with
     --- PREFETCH_CHAIN_DELAY from the chain itself (keep filling).
+    ---
+    --- A pending chain due no later than this request is left alone: it reads
+    --- the current page when it runs, so it is already the right fetch, and
+    --- unscheduling it on every turn is what starved a fast-flipping reader.
+    --- Only a request that would run sooner is worth replacing.
     schedulePrefetch = function(delay)
+        delay = delay or PREFETCH_DELAY
+        local due = now() + delay
+        -- Only a pending callback that is still in the future can be kept; a
+        -- deadline left behind by a cancelled callback is stale, not pending,
+        -- and treating it as pending would lock the chain down for good.
+        local pending = prefetch_due
+        if pending and pending > now() and pending <= due then return end
         UIManager:unschedule(prefetchNext)
-        UIManager:scheduleIn(delay or PREFETCH_DELAY, prefetchNext)
+        prefetch_due = due
+        UIManager:scheduleIn(delay, prefetchNext)
     end
 
     -- Re-arm the look-ahead on every page turn, including the initial one.
@@ -2749,7 +2957,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         if not reloading and src and previous and src ~= previous then
             local direction = src > previous and 1 or -1
             if direction ~= prefetch_state.direction or math.abs(src - previous) > PREFETCH_AHEAD then
-                worker:cancel()
+                cancelLanes()
             end
             prefetch_state.direction = direction
         end
@@ -2766,7 +2974,23 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                 reloadCurrentPage("retry after failure")
             end)
         end
-        schedulePrefetch()
+        -- The first turn of a chapter arms the look-ahead with no settle delay:
+        -- the reader is about to read a page, not to flip through them, so the
+        -- 0.35 s is dead time before the first prefetch forks -- measured on
+        -- device, the first prefetch of a 103-page chapter only started 1 s
+        -- after the first screen was ready. Later turns keep the delay, which
+        -- is what stops a fast-flipping reader from forking per turn.
+        turns_seen = turns_seen + 1
+        -- An explicit branch, not a one-liner `and nil or 0`: `true and nil` is
+        -- nil, so that idiom collapses to 0 on *every* turn and a fast-flipping
+        -- reader forks a prefetch per turn -- exactly what the delay prevents.
+        -- (Spelled out rather than quoted so a grep for the broken shape finds
+        -- nothing in this file; test_dual_lane.py simulates the collapse.)
+        if turns_seen == 1 then
+            schedulePrefetch(0)
+        else
+            schedulePrefetch()
+        end
     end
 
     -- The memory cache holds plain strings, so there is nothing to free, but a
@@ -2775,6 +2999,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     viewer.onCloseWidget = function(this, ...)
         closed = true
         worker:close()
+        prefetch_lane_b:close()
         UIManager:unschedule(prefetchNext)
         -- Left-handed hold flips the whole screen; the file manager does not
         -- want to inherit that, so the rotation the chapter was opened in is
@@ -3029,13 +3254,14 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         viewer.button_table,
     }
 
-    if viewer.rotated and (splitOn() or dualPageOn()
-        or (G_reader_settings:isTrue(AUTOCROP_KEY) and crop_cache[resume_source - 1] ~= false)) then
-        reloadCurrentPage("initial automatic rotation")
-    else
-        -- Refresh the progress bar and replaced controls using the decoded image.
-        viewer:update()
-    end
+    -- Nothing to re-render: the rotation the constructor wanted was dropped
+    -- above before the image widget was built, so what it painted is already
+    -- the upright screen. This used to be a branch that reloaded the page
+    -- whenever the constructor had rotated it -- which on a two-page scan was
+    -- every entry, one full decode of the sheet, for a screen that was wrong
+    -- anyway.
+    -- Refresh the progress bar and replaced controls using the decoded image.
+    viewer:update()
     UIManager:show(viewer)
     if continue then
         self:jumpToPage(viewer, count, currentSourcePage(), firstSlotOfSource)
