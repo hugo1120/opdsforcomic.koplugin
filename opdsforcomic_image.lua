@@ -66,8 +66,15 @@ function Image.isLarge(data)
     if not w or not h then return false end
     local scale = 1
     if data:sub(1, 8) == "\137PNG\13\10\26\10" and data:sub(13, 16) == "IHDR" then
+        local bit_depth = data:byte(25) or 8
         local color_type = data:byte(26)
-        if color_type == 4 or color_type == 6 then scale = 4 end
+        if color_type == 4 or color_type == 6 then
+            scale = 4
+        elseif color_type == 2 then
+            -- Route multi-megapixel RGB24/RGB48 color PNGs through lowmem
+            -- grayscale decode instead of allocating full 3-6 byte/px MuPDF RGB.
+            scale = bit_depth > 8 and 4 or 2
+        end
     elseif data:sub(1, 4) == "RIFF" and data:sub(9, 12) == "WEBP" then
         scale = 4
     end
@@ -101,6 +108,16 @@ function Image.decodeMupdf(data, log)
         error({kind = kind == "memory" and kind or "decode", detail = detail}, 0)
     end
     local ok, err = pcall(function()
+        local dw, dh = Image.dimensions(data)
+        if dw and dh then
+            local ok_perf, Perf = pcall(require, "opdsforcomic_perf")
+            if ok_perf and Perf and Perf.hasSystemRam then
+                local need = dw * dh * 4 + 48 * 1024 * 1024
+                if not Perf.hasSystemRam(need) then
+                    error({kind = "memory", detail = "insufficient physical RAM for MuPDF decode"}, 0)
+                end
+            end
+        end
         -- Match KOReader's store budget, but release this context on every path.
         ctx = M.fz_new_context_imp(nil, nil, 32 * 1024 * 1024, api.version)
         if ctx == nil then error({kind = "memory", detail = "cannot allocate MuPDF context"}, 0) end
@@ -145,7 +162,7 @@ function Image.decodeMupdf(data, log)
     return output
 end
 
-function Image.decode(data, log, is_split)
+function Image.decode(data, log, is_split, exact_fit)
     local jpeg = data:byte(1) == 255 and data:byte(2) == 216
     local webp = data:sub(1, 4) == "RIFF" and data:sub(9, 12) == "WEBP"
     local mono = not require("device"):hasColorScreen()
@@ -154,7 +171,7 @@ function Image.decode(data, log, is_split)
     if (Image.isLarge(data) or (jpeg and not Image.dimensions(data))) and mono then
         local Lowmem = require("opdsforcomic_lowmem")
         if data:sub(1, 8) == "\137PNG\13\10\26\10" then
-            return Lowmem.decodePNG(data, log, is_split)
+            return Lowmem.decodePNG(data, log, is_split, exact_fit)
         elseif jpeg then
             return Lowmem.decodeJPEG(data, log)
         end
@@ -166,6 +183,15 @@ function Image.decode(data, log, is_split)
             or (chunk == "VP8L" and #data >= 25 and math.floor(data:byte(25) / 16) % 2 == 1)
         if mono and (not w or not h or w * h * (has_alpha and 8 or 5) > 64 * 1024 * 1024) then
             return nil, "budget", "WebP decoded pixels exceed the 64 MiB working budget"
+        end
+        if w and h then
+            local ok_perf, Perf = pcall(require, "opdsforcomic_perf")
+            if ok_perf and Perf and Perf.hasSystemRam then
+                local need = w * h * (has_alpha and 8 or 5) + 48 * 1024 * 1024
+                if not Perf.hasSystemRam(need) then
+                    return nil, "memory", "insufficient physical RAM for WebP decode"
+                end
+            end
         end
         local decoder, output
         local ok, err = pcall(function()

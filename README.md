@@ -5,7 +5,7 @@ An OPDS client for KOReader: read comics from a server, with page prefetching, t
 
 **语言 / Language:** [中文](#中文) · [English](#english) · **详细文档 / Wiki:** [GitHub Wiki](https://github.com/hugo1120/opdsforcomic.koplugin/wiki)
 
-**当前版本 / Current version: [0.1.8](https://github.com/hugo1120/opdsforcomic.koplugin/releases/tag/0.1.8)**（2026-12-24）
+**当前版本 / Current version: [0.1.9](https://github.com/hugo1120/opdsforcomic.koplugin/releases/tag/0.1.9)**（2026-12-29）
 
 ---
 
@@ -32,16 +32,19 @@ Kobo 墨水屏实机，点图看原图 · on a Kobo, tap an image for the full s
 
 ## 中文
 
-完整更新记录见 [0.1.8 Release](https://github.com/hugo1120/opdsforcomic.koplugin/releases/tag/0.1.8)，详细使用手册、手势速查、快捷方式规则与架构说明见 [GitHub Wiki](https://github.com/hugo1120/opdsforcomic.koplugin/wiki)。
+完整更新记录见 [0.1.9 Release](https://github.com/hugo1120/opdsforcomic.koplugin/releases/tag/0.1.9)，详细使用手册、手势速查、快捷方式规则与架构说明见 [GitHub Wiki](https://github.com/hugo1120/opdsforcomic.koplugin/wiki)。
 
 ### 功能
 
 从 OPDS 服务器（Suwayomi、Komga、MangaAlpha）直接看漫画，不用先下载到本地。派生自 KOReader 内置的 `opds.koplugin`，两者可同时启用。
 
-- **页面预取与缓存**：双通道并行预取后续页；压缩数据内存缓存目标 12 MiB（至少保留两页），解码后的整页、半页缓存单张最多 10 MiB、合计最多 20 MiB；可选磁盘缓存默认关闭，上限 64 MiB。缓存预算不代表进程内存峰值。
-- **超大图低内存解码**：黑白屏（如 512 MB 的 Kobo）上超过约 800 万像素的 PNG/JPEG 走低内存路线——PNG 直接解成灰度并按设备屏幕面板尺寸（×1.15 余量）原生缩小，JPEG 在解码时缩小至约 800 万像素。适屏阅读清晰度保持正常，高倍率放大的细节会少于原图；彩色屏与普通尺寸图片不变。
-- **全方向旋转与图标化显示面板**：长按工具栏「旋转」弹出纯图标显示面板，支持 **4 向全方向旋转**（左转 90° / 0° 正向 / 右转 90° / 180° 倒置）、单页 / 双页 / 拆页、从右到左 / 从左到右、封面单页与反转翻页，选中项以图标下方短黑条指示；横向左右 90° 互切复用当前画面不重解、不拆双页。
-- **手势与极简工具栏**：适屏状态支持左右滑动翻页，屏蔽屏幕中部下滑误关阅读器；底部单排图标工具栏显示简洁 `当前 / 总页`，长按「适屏」一键全刷清残影，长按「关闭」直返章节列表。
+- **漫画单格长按放大（Panel Zoom）**：长按画面自动识别并弹窗放大所在漫画格（破框出血或无框画面自动以按压点为中心裁出 2× 局部区域兜底）；横长条漫画格在竖屏下自动旋转 90° 撑满屏幕（显示面板提供「分格放大」与「分格横转」两个独立开关，均默认开启）；单击任意处或遥控翻页立即关闭回到整页。
+- **后台子进程预解码与极速翻页**：双通道并行预取（含前景解码期异步重叠预取与断网恢复自动续拉）；独立低优先级子进程后台预解码（2 槽 LRU + 匿名 `/tmp` 零拷贝传输 + 半路接力升优）与 3 槽空闲预缩放；256 字节无分支 FFI LUT 加黑；压缩数据内存缓存目标 32 MiB（至少保留两页），解码后的整页/半页缓存深度 6（单张上限 10 MiB、总计上限 20 MiB）；可选磁盘缓存默认关闭，上限 64 MiB。缓存预算不代表进程内存峰值。
+- **超大图全格式低内存解码（512 MB 黑白屏）**：
+  - **超大渐进式彩页 JPEG（`SOF2`）**：对超出安全 DCT 系数内存（`> 180 MiB` 且 `>= 5600×4000`）的超高清渐进彩页自动启用 HTTP 流式提前截断 DC 预览（仅下载前 ~1–4 MB，省 90%+ 流量）与无分支单 Trace ARMv7 JIT 1/8 DC 解码，100–160 Mpx 怪兽彩页（YCbCr / YCCK）秒开且不挤占相邻黑白页；原生支持 CMYK / YCCK 灰度转换与实时物理内存动态上限；
+  - **超大 PNG（最高 512 Mpx / 65536）**：800 万像素以上直接 `libpng` 灰度解码并按屏幕面板尺寸（×1.15 余量）经 Leptonica `pixScaleSmooth` 原生缩小；超过 64 MiB 工作预算的巨型 PNG 自动走子进程隔离分带流式解码（4 MiB 条带，峰值内存约 15–30 MB）；当自动去白边与分格放大均关闭时自动按 1:1 屏幕视口原生解码，免除二次缩放。彩色屏与普通尺寸图片不变。
+- **全方向旋转与图标化显示面板**：长按工具栏「旋转」弹出纯图标显示面板，支持 **4 向全方向旋转**（左转 90° / 0° 正向 / 右转 90° / 180° 倒置）、单页 / 双页 / 拆页、从右到左 / 从左到右、封面单页、反转翻页与分格放大/横转，选中项以图标下方短黑条指示；横向左右 90° 互切及拆页旋转均复用已有缓冲不重解。
+- **手势防误触与极简工具栏**：适屏状态支持左右滑动翻页，屏蔽边缘拇指微滚误判反向翻页与屏幕中部下滑误关阅读器；底部单排图标工具栏显示简洁 `当前 / 总页`，长按「适屏」一键全刷清残影，长按「关闭」直返章节列表。
 - **明暗调节与前光面板**：扫描发白或太暗时一键调明暗——0.5 ~ 0.9 提亮（步长 0.1）、**1.0 原样**（带一键重置）、2 ~ 10 加深（步长 1.0），支持 JPEG / PNG / GIF / WebP / SVG。长按「明暗」打开设备自带前光面板（亮度、暖光等，无前光机型自动屏蔽）。
 - **自动去白边**（默认关）。
 - **渠道与子目录快捷方式（一键创建）**：
@@ -65,7 +68,7 @@ Kobo 墨水屏实机，点图看原图 · on a Kobo, tap an image for the full s
 
 ### 安装
 
-1. 从 [0.1.8 Release](https://github.com/hugo1120/opdsforcomic.koplugin/releases/tag/0.1.8) 下载 `opdsforcomic.koplugin.zip`，解压出 `opdsforcomic.koplugin` 文件夹。
+1. 从 [0.1.9 Release](https://github.com/hugo1120/opdsforcomic.koplugin/releases/tag/0.1.9) 下载 `opdsforcomic.koplugin.zip`，解压出 `opdsforcomic.koplugin` 文件夹（内含 11 个 `.lua` 文件，升级请整体覆盖）。
 2. 整个文件夹覆盖放进 KOReader 的 `plugins/`：Kobo `.adds/koreader/plugins/`，Kindle `koreader/plugins/`，Android `/sdcard/koreader/plugins/`，桌面 `~/.config/koreader/plugins/`。
 3. 完全退出 KOReader 再启动。
 
@@ -91,7 +94,7 @@ Kobo 墨水屏实机，点图看原图 · on a Kobo, tap an image for the full s
 
 **③ 阅读与快捷手势**：
 - 点屏幕**中间三分之一**唤出底部图标工具栏：适屏 / 旋转 / 跳页 / 裁剪 / 明暗 / 关闭；适屏下支持左右滑翻页。
-- **长按「适屏」**：立即全刷清残影；**长按「旋转」**：打开 4 向旋转与显示面板；**长按「跳页」**：打开前后各 5 章导航；**长按「明暗」**：打开设备前光面板；**长按「关闭」**：直返章节列表。
+- **长按漫画画面**：自动识别并弹窗放大当前漫画格（横长格自动转 90° 撑满屏幕，单击任意处或遥控翻页即关闭）；**长按「适屏」**：立即全刷清残影；**长按「旋转」**：打开 4 向旋转、排版与分格放大面板；**长按「跳页」**：打开前后各 5 章导航；**长按「明暗」**：打开设备前光面板；**长按「关闭」**：直返章节列表。
 - 「从右到左」默认开启，左开本漫画在显示面板里切换为从左到右；需要反转点按与横滑翻页方向时，在显示面板里勾选「反转翻页」。
 
 **拆页**：有些资源把跨页存成一张横图，打开拆页后按中线切开，两页各占一屏。跳页面板与服务端进度使用原始源页号，底部进度条按实际显示屏数计算。拆页开关会保留到其他章节，识别为单页的源图仍完整显示一屏。已知短板：扫描时就转了 90° 的单页也可能被当成双页切开，遇到请关闭拆页。
@@ -121,16 +124,19 @@ Kobo 墨水屏实机，点图看原图 · on a Kobo, tap an image for the full s
 
 ## English
 
-See the [0.1.8 Release](https://github.com/hugo1120/opdsforcomic.koplugin/releases/tag/0.1.8) for the changelog and the [GitHub Wiki](https://github.com/hugo1120/opdsforcomic.koplugin/wiki) for the full guide.
+See the [0.1.9 Release](https://github.com/hugo1120/opdsforcomic.koplugin/releases/tag/0.1.9) for the changelog and the [GitHub Wiki](https://github.com/hugo1120/opdsforcomic.koplugin/wiki) for the full guide.
 
 ### Features
 
 Read comics straight from an OPDS server (Suwayomi, Komga, MangaAlpha) without downloading them first. A fork of KOReader's bundled `opds.koplugin`; both can be enabled at once.
 
-- **Page prefetching and caching**: dual-lane parallel prefetching; compressed data targets a 12 MiB RAM budget, keeping at least two pages; decoded whole pages and halves retain up to 10 MiB each and 20 MiB in total. An optional disk cache is off by default and capped at 64 MiB. These budgets do not cap peak process memory.
-- **Low-memory decoding for oversized images**: on a monochrome screen (a 512 MB Kobo, say), PNG/JPEG above roughly 8 megapixels take a low-memory path — PNG decodes straight to grayscale and is scaled natively to the screen panel size (×1.15 margin), while JPEG is scaled during decode to roughly 8 megapixels. Fit-to-screen sharpness is unchanged; zooming in shows less detail than the original. Colour screens and ordinary sizes are unaffected.
-- **4-way rotation & icon-first display panel**: long press `Rotate` for an icon-first display panel with **all 4 orientations** (90° CCW / 0° upright / 90° CW / 180° upside-down), Single / Two-page / Split, RTL / LTR, Cover-first, and Flip-tap, with minimal bottom underline indicators. Switching 90° CW ↔ 90° CCW reuses the decoded buffer without re-decoding or leaving two-page mode.
-- **Gestures & streamlined toolbar**: horizontal swipe page turns in fit-to-screen mode; center south-swipe accidental-close protection; clean `current / total` page status in the toolbar; long press `Scale` for an instant full refresh; long press `Close` to return straight to the chapter list.
+- **Long-press manga panel zoom**: long press anywhere on a page to detect and pop up the comic panel under your finger (falls back cleanly to a centered 2× crop on borderless/bleed pages); wide horizontal panels auto-rotate 90° to fill portrait screens (independent `Panel zoom` and `Auto-rotate` toggles in the Display panel, both on by default); single tap anywhere or a remote page turn dismisses instantly.
+- **Background pre-decoding & ultra-fast paging**: dual-lane parallel prefetching (overlapping next-page network fetches with foreground decode, plus automatic resume on Wi-Fi reconnect); low-priority background subprocess pre-decoding (2-slot LRU + anonymous `/tmp` zero-copy transfer + priority-boosted inflight join) and 3-slot idle prescaling; branchless 256-byte FFI LUT grayscale gamma; 32 MiB compressed RAM cache (minimum two pages) and 6-slot decoded stash (10 MiB per entry, 20 MiB total). Optional disk cache is off by default (64 MiB cap). Budgets do not cap peak process memory.
+- **Low-memory decoding for giant scans (512 MB monochrome screens)**:
+  - **Oversized progressive colour JPEGs (`SOF2`)**: progressive JPEGs whose full DCT coefficient buffer exceeds safe RAM (`> 180 MiB` and `>= 5600×4000`) automatically trigger HTTP early-stop DC preview streaming (downloading only the initial ~1–4 MB, saving 90%+ bandwidth) paired with a branchless single-trace ARMv7 JIT 1/8 DC decoder — turning 100–160 Mpx YCbCr/YCCK covers from 25–73 s / OOM stalls into ~1–2 s opens while leaving normal pages untouched; native CMYK/YCCK grayscale conversion and dynamic physical-RAM limits included.
+  - **Oversized PNGs (up to 512 Mpx / 65536)**: PNGs above ~8 Mpx decode straight to grayscale and scale via Leptonica `pixScaleSmooth` (panel × 1.15); PNGs exceeding the 64 MiB working budget stream in 4 MiB horizontal bands inside an isolated child process (~15–30 MB peak RAM); when both Auto-crop and Panel zoom are off, decodes 1:1 to the exact screen viewport to eliminate secondary scaling. Colour screens and ordinary sizes are unaffected.
+- **4-way rotation & icon-first display panel**: long press `Rotate` for an icon-first display panel with **all 4 orientations** (90° CCW / 0° upright / 90° CW / 180° upside-down), Single / Two-page / Split, RTL / LTR, Cover-first, Flip-tap, and Panel zoom / Auto-rotate toggles, with minimal bottom underline indicators. Switching 90° CW ↔ 90° CCW and rotating split spreads reuse cached buffers without re-decoding.
+- **Anti-mistouch gestures & streamlined toolbar**: fit-to-screen horizontal swipe page turns with outward bezel thumb-roll protection and center south-swipe accidental-close blocking; clean `current / total` page status in the toolbar; long press `Scale` for an instant full refresh; long press `Close` to return straight to the chapter list.
 - **Tone & frontlight panel**: fix washed-out or too-dark scans — 0.5 – 0.9 brightens (step 0.1), **1.0 untouched** (with one-tap reset), 2 – 10 darkens (step 1.0), supporting JPEG / PNG / GIF / WebP / SVG. Long press `Tone` for the device's built-in frontlight panel (brightness, warmth where available; inert on devices without a frontlight).
 - **Auto margin crop** (off by default).
 - **Per-catalog & subcatalog shortcuts (one-tap creation)**:
@@ -154,7 +160,7 @@ Nothing to configure on the plugin side: install the remote app and put both on 
 
 ### Installation
 
-1. Download `opdsforcomic.koplugin.zip` from the [0.1.8 Release](https://github.com/hugo1120/opdsforcomic.koplugin/releases/tag/0.1.8) and unzip it to get the `opdsforcomic.koplugin` folder.
+1. Download `opdsforcomic.koplugin.zip` from the [0.1.9 Release](https://github.com/hugo1120/opdsforcomic.koplugin/releases/tag/0.1.9) and unzip it to get the `opdsforcomic.koplugin` folder (contains 11 `.lua` files; overwrite the whole folder when upgrading).
 2. Overwrite the whole folder inside KOReader's `plugins/`: Kobo `.adds/koreader/plugins/`, Kindle `koreader/plugins/`, Android `/sdcard/koreader/plugins/`, desktop `~/.config/koreader/plugins/`.
 3. Quit KOReader completely and start it again.
 
@@ -180,7 +186,7 @@ Nothing to configure on the plugin side: install the remote app and put both on 
 
 **③ Read & gestures**:
 - Tap the **middle third** of the screen for the bottom icon toolbar: Scale / Rotate / Go to / Crop / Tone / Close. Swipe left/right to turn pages when fit-to-screen.
-- **Long press `Scale`**: instant full refresh; **long press `Rotate`**: 4-way orientation & display panel; **long press `Go to`**: chapter navigator (±5 chapters); **long press `Tone`**: device frontlight panel; **long press `Close`**: return to chapter list.
+- **Long press the page image**: detect and pop up the comic panel under your finger (wide panels auto-rotate 90° to fill portrait screens; tap anywhere or send a remote page turn to dismiss); **long press `Scale`**: instant full refresh; **long press `Rotate`**: 4-way orientation, layout & panel zoom panel; **long press `Go to`**: chapter navigator (±5 chapters); **long press `Tone`**: device frontlight panel; **long press `Close`**: return to chapter list.
 - "Right to left" is on by default; switch to LTR for left-bound books, or enable "Flip tap" to invert left/right tap and swipe directions.
 
 **Split**: a spread stored as one landscape image is cut at the middle, so each half gets its own screen. `Go to` and server progress use original source page numbers; the bottom progress bar counts display screens. The split setting persists across chapters, and images identified as single pages remain one whole screen. Known gap: a single page stored a quarter-turn rotated may also be identified as a spread; turn the switch off for those.

@@ -226,6 +226,7 @@ function OPDS:onCloseWidget()
         pse.progress_queue = nil
     end
     require("opdsforcomic_worker").closeAll()
+    require("opdsforcomic_predecode").closeAll()
 end
 
 -- Exit and USBMS can tear down the UI before another scheduled tick runs.
