@@ -36,6 +36,12 @@ local function ensurePosixCdefs(ffi, C)
     if not pcall(function() return C.free end) then
         pcall(ffi.cdef, "void free(void *);")
     end
+    if not pcall(ffi.typeof, "struct pollfd") then
+        pcall(ffi.cdef, "struct pollfd { int fd; short events; short revents; };")
+    end
+    if not pcall(function() return C.poll end) then
+        pcall(ffi.cdef, "int poll(struct pollfd *, unsigned long, int);")
+    end
 end
 
 -- Opens an anonymous tmpfs transfer file in /tmp and unlinks it BEFORE fork()
@@ -146,6 +152,123 @@ function Worker:close()
     self.closed = true
     self:cancel()
     live[self] = nil
+end
+
+--- Blocks briefly to join an in-flight prefetch child already downloading
+--- `index`, instead of killing a nearly finished HTTP transfer and restarting
+--- from byte 0. Returns data, nil, wait_ms on success, or nil, reason, wait_ms.
+function Worker:join(index, max_wait_s)
+    local job = self.job
+    if not job or job.index ~= index or not job.fd or self.closed then
+        return nil, "no matching job", 0
+    end
+    local ffi = require("ffi")
+    local C = ffi.C
+    local ffiutil = require("ffi/util")
+    local UI = require("ui/uimanager")
+    local opts = self.options
+    local max_bytes = opts.max_bytes
+    local now = opts.now or ffiutil.getTimestamp
+
+    UI:unschedule(job.poll)
+    if ffi.os == "Linux" then
+        ensurePosixCdefs(ffi, C)
+    end
+
+    local join_started = now()
+    local limit = max_wait_s or opts.timeout or 8
+    local deadline = math.min(job.started + (opts.timeout or 30), join_started + limit)
+    local pfd = (ffi.os == "Linux") and pcall(ffi.typeof, "struct pollfd")
+        and ffi.new("struct pollfd[1]") or nil
+
+    local function finishJoin(data, reason)
+        local wait_ms = math.max(0, math.floor((now() - join_started) * 1000))
+        if self.job == job then
+            self:cancel()
+        end
+        return data, reason, wait_ms
+    end
+
+    while self.job == job and not self.closed do
+        local drained = 0
+        while drained < 512 * 1024 do
+            local available = ffiutil.getNonBlockingReadSize(job.fd)
+            if available == nil then return finishJoin(nil, "pipe error") end
+            if available == 0 then break end
+            local amount = math.min(available, 64 * 1024, 512 * 1024 - drained)
+            local n = tonumber(C.read(job.fd, job.buffer, amount))
+            if n > 0 then
+                drained = drained + n
+                local chunk = ffi.string(job.buffer, n)
+                if not job.expected then
+                    local header = job.header .. chunk
+                    local newline = header:find("\n", 1, true)
+                    if not newline then
+                        if #header > 64 then return finishJoin(nil, "invalid header") end
+                        job.header = header
+                        chunk = ""
+                    else
+                        if newline > 64 then return finishJoin(nil, "invalid header") end
+                        local kind, length, fetch_ms = header:sub(1, newline - 1):match("^([DES]) (%d+) (%d+)$")
+                        length, fetch_ms = tonumber(length), tonumber(fetch_ms)
+                        local cap = kind == "E" and 240 or max_bytes
+                        if not length or length < 1 or length > cap or not fetch_ms then
+                            return finishJoin(nil, "invalid header")
+                        end
+                        job.expected, job.fetch_ms, job.header = length, fetch_ms, nil
+                        if kind == "S" then
+                            if not job.xfer_fd then return finishJoin(nil, "missing xfer fd") end
+                            local body, xerr = readXferString(ffi, C, job.xfer_fd, length)
+                            job.completed = true
+                            if body then return finishJoin(body, nil) end
+                            return finishJoin(nil, xerr or "xfer read failed")
+                        end
+                        job.error_response = kind == "E"
+                        chunk = header:sub(newline + 1)
+                    end
+                end
+                if #chunk > 0 then
+                    job.chunks[#job.chunks + 1] = chunk
+                    job.bytes = job.bytes + #chunk
+                end
+                if job.bytes > (job.expected or max_bytes) then
+                    return finishJoin(nil, "oversized response")
+                end
+            elseif n < 0 and ffi.errno() ~= 4 then
+                return finishJoin(nil, "read error")
+            else
+                break
+            end
+        end
+        if not job.reaped and ffiutil.isSubProcessDone(job.pid) then
+            job.reaped = true
+        end
+        if job.reaped then
+            local remaining = ffiutil.getNonBlockingReadSize(job.fd)
+            if remaining == 0 then
+                if job.expected and job.bytes == job.expected then
+                    job.completed = true
+                    local body = table.concat(job.chunks)
+                    if job.error_response then return finishJoin(nil, body) end
+                    return finishJoin(body, nil)
+                end
+                return finishJoin(nil, "incomplete response")
+            end
+        end
+        local left = deadline - now()
+        if left <= 0 then
+            return finishJoin(nil, "join deadline")
+        end
+        if pfd then
+            pfd[0].fd = job.fd
+            pfd[0].events = 1 -- POLLIN
+            pfd[0].revents = 0
+            C.poll(pfd, 1, math.min(100, math.max(1, math.floor(left * 1000))))
+        else
+            ffiutil.usleep(5000)
+        end
+    end
+    return finishJoin(nil, "cancelled")
 end
 
 function Worker.closeAll()

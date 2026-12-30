@@ -87,6 +87,284 @@ function Perf.grayscale(bb, log)
     return gray
 end
 
+-- Fast 2-pass fixed-point streaming k-box + bilinear downscaler for 8-bit
+-- grayscale (TYPE_BB8) BlitBuffers across ALL comic resolutions (0.125x..0.99x):
+--   * factor >= 0.50 (k=1): 2-pass bilinear (1600x2400 -> 1236x1855: 96 ms, 17 ms/tick)
+--   * 0.25 <= factor < 0.50 (k=2): on-the-fly 2x2 box row + bilinear (3113x2233 -> 1404: 93 ms vs MuPDF 220 ms; 4000x3000 -> 1404: 131 ms vs MuPDF 415 ms)
+--   * 0.125 <= factor < 0.25 (k=4): on-the-fly 4x4 box row + bilinear (6000x4000 -> 1404: 343 ms vs MuPDF 1097 ms)
+-- On-the-fly kxk pre-averaging uses only a single scratch row (~2 KB) instead
+-- of a full intermediate image, prevents screentone moire/pixel-skipping below
+-- 0.5x, and yields to touch/remote events every ~16-20 ms via step().
+local FAST_SCALE_MIN_FACTOR = 0.125
+local PRESCALE_PIXELS_PER_TICK = 400000
+Perf.FAST_SCALE_MIN_FACTOR = FAST_SCALE_MIN_FACTOR
+
+local _ok_bit, _bit = pcall(require, "bit")
+local _band = _ok_bit and _bit.band or nil
+local _bor = _ok_bit and _bit.bor or nil
+local _lshift = _ok_bit and _bit.lshift or nil
+local _rshift = _ok_bit and _bit.rshift or nil
+local _ok_ffi, _ffi = pcall(require, "ffi")
+
+local function box2x2Gray8Row(r0, r1, out, hw, hw4)
+    for x = 0, hw4 - 1, 4 do
+        local sx = x * 2
+        out[x]     = _rshift(r0[sx]     + r0[sx + 1] + r1[sx]     + r1[sx + 1] + 2, 2)
+        out[x + 1] = _rshift(r0[sx + 2] + r0[sx + 3] + r1[sx + 2] + r1[sx + 3] + 2, 2)
+        out[x + 2] = _rshift(r0[sx + 4] + r0[sx + 5] + r1[sx + 4] + r1[sx + 5] + 2, 2)
+        out[x + 3] = _rshift(r0[sx + 6] + r0[sx + 7] + r1[sx + 6] + r1[sx + 7] + 2, 2)
+    end
+    for x = hw4, hw - 1 do
+        local sx = x * 2
+        out[x] = _rshift(r0[sx] + r0[sx + 1] + r1[sx] + r1[sx + 1] + 2, 2)
+    end
+end
+
+local function box4x4Gray8Row(sp, spitch, out, hw)
+    local r0 = sp
+    local r1 = r0 + spitch
+    local r2 = r1 + spitch
+    local r3 = r2 + spitch
+    for x = 0, hw - 1 do
+        local sx = x * 4
+        local s = r0[sx] + r0[sx + 1] + r0[sx + 2] + r0[sx + 3]
+                + r1[sx] + r1[sx + 1] + r1[sx + 2] + r1[sx + 3]
+                + r2[sx] + r2[sx + 1] + r2[sx + 2] + r2[sx + 3]
+                + r3[sx] + r3[sx + 1] + r3[sx + 2] + r3[sx + 3]
+        out[x] = _rshift(s + 8, 4)
+    end
+end
+
+local function hinterpGray8Row(sr, out, xi, xf, dw, dw4)
+    for x = 0, dw4 - 1, 4 do
+        local i0 = xi[x];     local a0 = sr[i0]; out[x]     = a0 * 128 + (sr[i0 + 1] - a0) * xf[x]
+        local i1 = xi[x + 1]; local a1 = sr[i1]; out[x + 1] = a1 * 128 + (sr[i1 + 1] - a1) * xf[x + 1]
+        local i2 = xi[x + 2]; local a2 = sr[i2]; out[x + 2] = a2 * 128 + (sr[i2 + 1] - a2) * xf[x + 2]
+        local i3 = xi[x + 3]; local a3 = sr[i3]; out[x + 3] = a3 * 128 + (sr[i3 + 1] - a3) * xf[x + 3]
+    end
+    for x = dw4, dw - 1 do
+        local i0 = xi[x]; local a0 = sr[i0]
+        out[x] = a0 * 128 + (sr[i0 + 1] - a0) * xf[x]
+    end
+end
+
+local function fetchHinterpRow(sp, spitch, ey, out, xi, xf, dw, dw4, k, box_row, ew, ew4)
+    if k == 1 then
+        hinterpGray8Row(sp + ey * spitch, out, xi, xf, dw, dw4)
+    elseif k == 2 then
+        local r0 = sp + (ey * 2) * spitch
+        box2x2Gray8Row(r0, r0 + spitch, box_row, ew, ew4)
+        hinterpGray8Row(box_row, out, xi, xf, dw, dw4)
+    else
+        box4x4Gray8Row(sp + (ey * 4) * spitch, spitch, box_row, ew)
+        hinterpGray8Row(box_row, out, xi, xf, dw, dw4)
+    end
+end
+
+local function vinterpGray8RowAligned(h0, h1, dr, wy1, dw, dw4)
+    local dr32 = _ffi.cast("uint32_t*", dr)
+    local j = 0
+    for x = 0, dw4 - 1, 4 do
+        local t0 = h0[x];     local p0 = _rshift(t0 * 128 + (h1[x]     - t0) * wy1 + 8192, 14)
+        local t1 = h0[x + 1]; local p1 = _rshift(t1 * 128 + (h1[x + 1] - t1) * wy1 + 8192, 14)
+        local t2 = h0[x + 2]; local p2 = _rshift(t2 * 128 + (h1[x + 2] - t2) * wy1 + 8192, 14)
+        local t3 = h0[x + 3]; local p3 = _rshift(t3 * 128 + (h1[x + 3] - t3) * wy1 + 8192, 14)
+        dr32[j] = _bor(p0, _lshift(p1, 8), _lshift(p2, 16), _lshift(p3, 24))
+        j = j + 1
+    end
+    for x = dw4, dw - 1 do
+        local t = h0[x]
+        dr[x] = _rshift(t * 128 + (h1[x] - t) * wy1 + 8192, 14)
+    end
+end
+
+local function vinterpGray8RowBytes(h0, h1, dr, wy1, dw, dw4)
+    for x = 0, dw4 - 1, 4 do
+        local t0 = h0[x];     dr[x]     = _rshift(t0 * 128 + (h1[x]     - t0) * wy1 + 8192, 14)
+        local t1 = h0[x + 1]; dr[x + 1] = _rshift(t1 * 128 + (h1[x + 1] - t1) * wy1 + 8192, 14)
+        local t2 = h0[x + 2]; dr[x + 2] = _rshift(t2 * 128 + (h1[x + 2] - t2) * wy1 + 8192, 14)
+        local t3 = h0[x + 3]; dr[x + 3] = _rshift(t3 * 128 + (h1[x + 3] - t3) * wy1 + 8192, 14)
+    end
+    for x = dw4, dw - 1 do
+        local t = h0[x]
+        dr[x] = _rshift(t * 128 + (h1[x] - t) * wy1 + 8192, 14)
+    end
+end
+
+local GrayScaler = {}
+GrayScaler.__index = GrayScaler
+
+function GrayScaler:step(max_rows)
+    if not self.dst or not self.src or self.src.data == nil then return true end
+    if self.y >= self.dh then return true end
+    local rows = max_rows or self.rows_per_tick
+    local y_end = self.y + rows
+    if y_end > self.dh then y_end = self.dh end
+    local sp, dp, spitch, dpitch = self.sp, self.dp, self.spitch, self.dpitch
+    local xi, xf, dw, dw4 = self.xi, self.xf, self.dw, self.dw4
+    local h0, h1, cy0, cy1 = self.h0, self.h1, self.cy0, self.cy1
+    local max_sy, scale_y, sy1_max = self.max_sy, self.scale_y, self.sy1_max
+    local aligned = self.aligned
+    local k, box_row, ew, ew4 = self.box_k, self.box_row, self.ew, self.ew4
+    for y = self.y, y_end - 1 do
+        local fy = (y + 0.5) * scale_y - 0.5
+        if fy < 0 then fy = 0 end
+        local iy = math.floor(fy)
+        local ffrac = fy - iy
+        if iy > max_sy then iy = max_sy; ffrac = 1.0 end
+        local iy1 = iy + 1
+        if iy1 > sy1_max then iy1 = sy1_max end
+        local wy1 = math.floor(ffrac * 128 + 0.5)
+        if iy ~= cy0 then
+            if iy == cy1 then
+                h0, h1 = h1, h0
+                cy0 = iy
+                fetchHinterpRow(sp, spitch, iy1, h1, xi, xf, dw, dw4, k, box_row, ew, ew4)
+                cy1 = iy1
+            else
+                fetchHinterpRow(sp, spitch, iy, h0, xi, xf, dw, dw4, k, box_row, ew, ew4)
+                cy0 = iy
+                fetchHinterpRow(sp, spitch, iy1, h1, xi, xf, dw, dw4, k, box_row, ew, ew4)
+                cy1 = iy1
+            end
+        end
+        if aligned then
+            vinterpGray8RowAligned(h0, h1, dp + y * dpitch, wy1, dw, dw4)
+        else
+            vinterpGray8RowBytes(h0, h1, dp + y * dpitch, wy1, dw, dw4)
+        end
+    end
+    self.h0, self.h1, self.cy0, self.cy1 = h0, h1, cy0, cy1
+    self.y = y_end
+    return self.y >= self.dh
+end
+
+function GrayScaler:finish()
+    if not self.dst then return nil end
+    if self.y < self.dh then
+        if not self.src or self.src.data == nil then
+            self:free()
+            return nil
+        end
+        self:step(self.dh - self.y)
+    end
+    local out = self.dst
+    self.dst = nil
+    self.src = nil
+    return out
+end
+
+function GrayScaler:free()
+    if self.dst then
+        self.dst:free()
+        self.dst = nil
+    end
+    self.src = nil
+end
+
+--- Creates an incremental streaming k-box + 2-pass bilinear scaler for a real
+--- TYPE_BB8 buffer when both axes are downscaled by factor >= 0.125.
+--- Returns nil for color/alpha buffers, mocks, degenerate sizes, or < 0.125x
+--- shrinks so callers cleanly fall back to MuPDF RenderImage:scaleBlitBuffer.
+function Perf.createGrayScaler(source, tw, th)
+    if not _ok_ffi or not _ok_bit then return nil end
+    if not source or type(source.data) ~= "cdata" or not source.stride or not source.getType then
+        return nil
+    end
+    local sw, sh = source:getWidth(), source:getHeight()
+    if not sw or not sh or sw < 2 or sh < 2 or not tw or not th or tw < 1 or th < 1 then
+        return nil
+    end
+    if tw >= sw and th >= sh then return nil end
+    local min_f = math.min(tw / sw, th / sh)
+    if min_f < FAST_SCALE_MIN_FACTOR then
+        return nil
+    end
+    local k = 1
+    if min_f < 0.25 and sw >= 8 and sh >= 8 then
+        k = 4
+    elseif min_f < 0.5 and sw >= 4 and sh >= 4 then
+        k = 2
+    end
+    local ew, eh = math.floor(sw / k), math.floor(sh / k)
+    if ew < 2 or eh < 2 then return nil end
+    local ok_bb, BB = pcall(require, "ffi/blitbuffer")
+    if not ok_bb or not BB or not BB.TYPE_BB8 or source:getType() ~= BB.TYPE_BB8 then
+        return nil
+    end
+    local ok_alloc, dst = pcall(BB.new, tw, th, BB.TYPE_BB8)
+    if not ok_alloc or not dst or type(dst.data) ~= "cdata" then
+        if dst and dst.free then pcall(dst.free, dst) end
+        return nil
+    end
+    local xi = _ffi.new("int32_t[?]", tw)
+    local xf = _ffi.new("uint8_t[?]", tw)
+    local max_sx = ew - 2
+    local scale_x = ew / tw
+    for x = 0, tw - 1 do
+        local fx = (x + 0.5) * scale_x - 0.5
+        if fx < 0 then fx = 0 end
+        local ix = math.floor(fx)
+        local frac = fx - ix
+        if ix > max_sx then ix = max_sx; frac = 1.0 end
+        xi[x] = ix
+        xf[x] = math.floor(frac * 128 + 0.5)
+    end
+    local dpitch = tonumber(dst.stride)
+    return setmetatable({
+        src = source,
+        dst = dst,
+        sp = _ffi.cast("uint8_t*", source.data),
+        dp = _ffi.cast("uint8_t*", dst.data),
+        spitch = tonumber(source.stride),
+        dpitch = dpitch,
+        aligned = (_band(dpitch, 3) == 0),
+        sw = sw, sh = sh, ew = ew, eh = eh, ew4 = _band(ew, -4),
+        box_k = k,
+        box_row = (k > 1) and _ffi.new("uint8_t[?]", ew) or nil,
+        dw = tw, dh = th,
+        dw4 = _band(tw, -4),
+        xi = xi, xf = xf,
+        h0 = _ffi.new("uint16_t[?]", tw),
+        h1 = _ffi.new("uint16_t[?]", tw),
+        cy0 = -1, cy1 = -1,
+        max_sy = eh - 2,
+        sy1_max = eh - 1,
+        scale_y = eh / th,
+        rows_per_tick = math.max(32, math.floor(PRESCALE_PIXELS_PER_TICK / (tw * k))),
+        y = 0,
+    }, GrayScaler)
+end
+
+--- Scales a BlitBuffer using the fast FFI 2-pass grayscale bilinear path when
+--- eligible (TYPE_BB8, factor >= 0.5), falling back to MuPDF otherwise.
+function Perf.scaleBlitBufferFast(source, tw, th)
+    local scaler = Perf.createGrayScaler(source, tw, th)
+    if scaler then
+        local out = scaler:finish()
+        if out then return out end
+    end
+    local ok, result = pcall(function()
+        return require("ui/renderimage"):scaleBlitBuffer(source, tw, th, false)
+    end)
+    if ok and result and result ~= source then
+        return result
+    end
+    return nil
+end
+
+--- Starts a cooperative incremental fit-to-screen prescaler for idle ticks.
+--- Returns scaler, tw, th (or nil, tw, th when synchronous fallback is needed).
+function Perf.createPrescaler(source, avail_w, avail_h, rotated)
+    if not source or not avail_w or not avail_h or avail_w < 1 or avail_h < 1 then return nil end
+    local w, h = source:getWidth(), source:getHeight()
+    if w < 1 or h < 1 then return nil end
+    local factor = rotated and math.min(avail_w / h, avail_h / w) or math.min(avail_w / w, avail_h / h)
+    if not factor or factor <= 0 or factor >= 1 then return nil end
+    local tw, th = math.max(1, math.floor(w * factor)), math.max(1, math.floor(h * factor))
+    return Perf.createGrayScaler(source, tw, th), tw, th
+end
+
 -- Wrap only this widget. Its source remains full resolution for future zooms;
 -- ImageWidget owns the temporary scaled/rotated buffer, as in its normal path.
 --
@@ -105,16 +383,14 @@ function Perf.prescaleBuffer(source, avail_w, avail_h, rotated)
     local factor = rotated and math.min(avail_w / h, avail_h / w) or math.min(avail_w / w, avail_h / h)
     if not factor or factor <= 0 or factor >= 1 then return nil end
     local tw, th = math.max(1, math.floor(w * factor)), math.max(1, math.floor(h * factor))
-    local ok, result = pcall(function()
-        return require("ui/renderimage"):scaleBlitBuffer(source, tw, th, false)
-    end)
-    if ok and result and result ~= source then
+    local result = Perf.scaleBlitBufferFast(source, tw, th)
+    if result and result ~= source then
         return result, tw, th
     end
     return nil
 end
 
-function Perf.prepareWidget(widget, log, now, take_prescaled, save_prescaled)
+function Perf.prepareWidget(widget, log, now, take_prescaled, save_prescaled, on_display)
     local render = widget._render
     widget._render = function(this)
         if this._bb then return end
@@ -145,10 +421,8 @@ function Perf.prepareWidget(widget, log, now, take_prescaled, save_prescaled)
                 end
             end
             if not scaled then
-                local ok, result = pcall(function()
-                    return require("ui/renderimage"):scaleBlitBuffer(source, tw, th, false)
-                end)
-                if ok and result and result ~= source then
+                local result = Perf.scaleBlitBufferFast(source, tw, th)
+                if result and result ~= source then
                     scaled = result
                     this.image, this.image_disposable, this.scale_factor = scaled, true, 1
                     if requested == 0 and save_prescaled then
@@ -190,7 +464,11 @@ function Perf.prepareWidget(widget, log, now, take_prescaled, save_prescaled)
                 suffix = rotated and " (scale before rotation)" or " (scale)"
             end
         end
-        log("display: %d ms%s", math.floor((now() - started) * 1000), suffix)
+        local display_ms = math.floor((now() - started) * 1000)
+        log("display: %d ms%s", display_ms, suffix)
+        if on_display then
+            on_display(display_ms, used_prescaled and true or false, scaled ~= nil)
+        end
     end
 end
 

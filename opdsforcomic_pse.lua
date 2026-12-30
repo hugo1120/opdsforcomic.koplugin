@@ -830,7 +830,7 @@ end
 --- screen after this one does, and cutting it there would mean decoding the
 --- whole sheet all over again -- by a wide margin the most expensive thing this
 --- plugin does. A 12.6 Mpx spread costs ~950 ms that way and ~35 ms this way.
-local function renderSlot(data, index, half, rotated, crop_cache, half_crop_cache, stash, predecoded_bb, exact_fit)
+local function renderSlot(data, index, half, rotated, crop_cache, half_crop_cache, stash, predecoded_bb, exact_fit, predecoded_gamma)
     -- Where a slow page turn actually goes. Everything here but the decode is
     -- this plugin's own work, and on a measured turn that was 551 ms of
     -- 1180 ms -- nearly half, and the reason the work moved off the decoder.
@@ -861,6 +861,9 @@ local function renderSlot(data, index, half, rotated, crop_cache, half_crop_cach
     local gamma_ms, darken_ok = 0, false
     local cut_ms, crop_ms, keep_ms = 0, 0, 0
     local gamma_value = gammaValue()
+    local already_toned = predecoded_bb ~= nil and predecoded_gamma ~= nil
+        and math.abs(predecoded_gamma - gamma_value) < 1e-3
+        and bb:getType() == require("ffi/blitbuffer").TYPE_BB8
 
     --- Curves one finished buffer, timing it. A missing or failing backend
     --- leaves the page as it is, never fails it.
@@ -878,7 +881,7 @@ local function renderSlot(data, index, half, rotated, crop_cache, half_crop_cach
     --- Every buffer that leaves here carries the curve, the stashed one
     --- included, or the next page turn would show the same sheet both ways.
     local function tone(buffer)
-        if not buffer or gamma_value == DARKEN_DEFAULT then return buffer end
+        if not buffer or gamma_value == DARKEN_DEFAULT or already_toned then return buffer end
         local gm_started = now()
         local darkened = applyDarken(buffer, gamma_value)
         gamma_ms = gamma_ms + elapsedMs(gm_started)
@@ -1243,7 +1246,7 @@ end
 
 -- Both decoded caches share a byte budget; full-size RGB scans can be much
 -- larger than the usual pages. The viewer always owns a separate copy.
-function OPDSPSE:trimStash(halves, pages)
+function OPDSPSE:trimStash(halves, pages, on_evict)
     local total = 0
     for _, list in ipairs({ halves, pages }) do
         for _, entry in ipairs(list) do
@@ -1257,6 +1260,7 @@ function OPDSPSE:trimStash(halves, pages)
         local entry = table.remove(list)
         if not entry then break end
         total = total - entry.bb.stride * entry.bb.h
+        if on_evict then on_evict(entry.bb) end
         entry.bb:free()
     end
 end
@@ -1456,7 +1460,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     -- breaker's own line ("N failures in 60 s") is the other place a
     -- log says which of the two it came from. The label stays "perf-fixes" so
     -- the tooling that slices on it keeps working.
-    log("opening stream: %d pages [perf-fixes 0.1.9]", count)
+    log("opening stream: %d pages [perf-fixes 0.1.10]", count)
 
     -- Raw image bytes, keyed by 0-based page index (ImageViewer page numbers
     -- are 1-based, so index == key - 1, as elsewhere in this file).
@@ -1598,15 +1602,23 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     --- `keep` newest entries per list survive, which the pre-emptive release
     --- below uses to hold on to the page it just rendered. Not rebinding the
     --- lists to fresh tables, so the keeps can stay where they are.
-    -- Small LRU of fit-to-screen pre-scaled BlitBuffers (up to 3 slots, <= 8 MiB)
-    -- so forward turns (prewarmed), back turns, and toolbar show/hide redraws
-    -- skip MuPDF scaleBlitBuffer on the UI critical path.
-    local PRESCALED_MAX_SLOTS = 3
-    local PRESCALED_MAX_BYTES = 8 * 1024 * 1024
+    -- Multi-slot LRU of fit-to-screen pre-scaled BlitBuffers (6 slots, <= 16 MiB,
+    -- matching STASH_DEPTH = 6) so forward turns (prewarmed), 3-5 page back-and-forth
+    -- bounces, and toolbar show/hide redraws skip scaling on the UI critical path.
+    local PRESCALED_MAX_SLOTS = 6
+    local PRESCALED_MAX_BYTES = 16 * 1024 * 1024
     local PRESCALED_ENTRY_MAX = 4 * 1024 * 1024
     local prescaled_cache = {}
     local prescaled_bytes = 0
+    local function cancelPendingPrescale(bb_filter)
+        local p = prescaled_cache.pending
+        if p and (not bb_filter or p.src_bb == bb_filter) then
+            if p.scaler then p.scaler:free() end
+            prescaled_cache.pending = nil
+        end
+    end
     local function dropPrescaled()
+        cancelPendingPrescale()
         for i = #prescaled_cache, 1, -1 do
             if prescaled_cache[i].bb then prescaled_cache[i].bb:free() end
             prescaled_cache[i] = nil
@@ -1679,6 +1691,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         for i = #stash_entries, 1, -1 do
             local entry = stash_entries[i]
             if entry.key == key then
+                cancelPendingPrescale(entry.bb)
                 entry.bb:free()
                 table.remove(stash_entries, i)
             end
@@ -1692,9 +1705,10 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         while #stash_entries > STASH_DEPTH do
             local evicted = table.remove(stash_entries)
             log("stash: evict key %d, %d kept", evicted.key, #stash_entries)
+            cancelPendingPrescale(evicted.bb)
             evicted.bb:free()
         end
-        self:trimStash(stash_entries, page_stash)
+        self:trimStash(stash_entries, page_stash, cancelPendingPrescale)
     end
 
     --- A private copy of the stashed half, or nil. The copy is not decoration:
@@ -1712,6 +1726,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                 -- re-cuts and re-stashes it the right way round instead of
                 -- finding this one again.
                 if entry.rtl ~= rtlReading() then
+                    cancelPendingPrescale(entry.bb)
                     entry.bb:free()
                     table.remove(stash_entries, i)
                     return nil
@@ -1749,6 +1764,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                 -- The same page arriving twice in one step: keep the fresher
                 -- buffer rather than carrying the picture twice and evicting a
                 -- different page for the privilege.
+                cancelPendingPrescale(entry.bb)
                 entry.bb:free()
                 table.remove(page_stash, i)
             end
@@ -1770,9 +1786,10 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         while #page_stash > STASH_DEPTH do
             local evicted = table.remove(page_stash)
             log("stash: evict whole page %d, %d kept", evicted.index, #page_stash)
+            cancelPendingPrescale(evicted.bb)
             evicted.bb:free()
         end
-        self:trimStash(stash_entries, page_stash)
+        self:trimStash(stash_entries, page_stash, cancelPendingPrescale)
     end
 
     --- A private copy of the stashed whole page, or nil. Spelled out rather than
@@ -1791,6 +1808,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                 -- split are both checked because both change the pixels, and
                 -- neither wipes the stash the way a change of crop or tone does.
                 if entry.rotated ~= isRotated() or entry.split ~= splitOn() then
+                    cancelPendingPrescale(entry.bb)
                     entry.bb:free()
                     table.remove(page_stash, i)
                     return nil
@@ -1902,8 +1920,32 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     --- slot before ImageViewer updates the page counter.
     local function learnSlots(page, n)
         if slots[page] == n then return end
+        local old = slots[page] or 2
         slots[page] = n
-        if n ~= 2 then dropPrescaled() end
+        local delta = n - old
+        if delta ~= 0 then
+            -- Preserve every cached prescaled page BEFORE `page` (their slot
+            -- numbers did not move!), drop only `page` itself, and shift any
+            -- cached slots strictly AFTER `page` by `delta`.
+            for i = #prescaled_cache, 1, -1 do
+                local e = prescaled_cache[i]
+                if e.src == page then
+                    prescaled_bytes = prescaled_bytes - e.bytes
+                    e.bb:free()
+                    table.remove(prescaled_cache, i)
+                elseif e.src and e.src > page then
+                    e.slot = e.slot + delta
+                end
+            end
+            local pend = prescaled_cache.pending
+            if pend then
+                if pend.src == page then
+                    cancelPendingPrescale()
+                elseif pend.src and pend.src > page then
+                    pend.slot = pend.slot + delta
+                end
+            end
+        end
         log("page %d: %s", page,
             n == 2 and "two pages on the sheet, splitting" or "one page on the sheet")
         if viewer then viewer._images_list_nb = slotCount() end
@@ -1922,6 +1964,24 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                 table.remove(prescaled_cache, i)
                 table.insert(prescaled_cache, 1, p)
                 return copyBlitbuffer(p.bb)
+            end
+        end
+        local pend = prescaled_cache.pending
+        if pend and pend.slot == slot and pend.src == cur_src and pend.src_w == w and pend.src_h == h
+            and pend.tw == tw and pend.th == th and pend.angle == angle
+            and pend.rtl == rtl and pend.rotated == rot and pend.split == spl then
+            prescaled_cache.pending = nil
+            local done_bb = pend.scaler and pend.scaler:finish() or nil
+            if done_bb then
+                local copy = copyBlitbuffer(done_bb)
+                storePrescaled({
+                    slot = pend.slot, src = pend.src,
+                    src_w = pend.src_w, src_h = pend.src_h,
+                    tw = pend.tw, th = pend.th, angle = pend.angle,
+                    rtl = pend.rtl, rotated = pend.rotated, split = pend.split,
+                    bb = done_bb,
+                })
+                return copy
             end
         end
         return nil
@@ -2276,8 +2336,8 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         return remote_url .. "#" .. index
     end
 
-    -- Memory first, then disk, then network. Returns data plus where it came
-    -- from, so the log shows whether prefetching is actually paying off.
+    -- Memory first, then disk, then join an in-flight prefetch lane for this
+    -- exact page (if any), then foreground network. Returns data plus source.
     local function loadPage(index, is_prefetch)
         local data = cache[index]
         if data then return data, "mem" end
@@ -2285,6 +2345,38 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         if data then
             cacheStore(index, data)
             return data, "disk"
+        end
+        if not is_prefetch then
+            local hit_lane, other_lane
+            if worker.job and worker.job.index == index then
+                hit_lane, other_lane = worker, prefetch_lane_b
+            elseif prefetch_lane_b.job and prefetch_lane_b.job.index == index then
+                hit_lane, other_lane = prefetch_lane_b, worker
+            end
+            if hit_lane and hit_lane.join then
+                -- Stop only the unrelated lane so the in-flight transfer for
+                -- `index` gets full link bandwidth instead of restarting from 0.
+                if other_lane and other_lane.job then
+                    local other_idx = other_lane.job.index
+                    other_lane:cancel()
+                    if other_idx ~= nil then prefetch_state.inflight[other_idx] = nil end
+                end
+                local jdata, jerr, jwait = hit_lane:join(index, FETCH_BLOCK_TIMEOUT)
+                prefetch_state.inflight[index] = nil
+                if jdata then
+                    cacheStore(index, jdata)
+                    diskCachePut(pageKey(index), jdata)
+                    log("page %d: joined inflight prefetch (%d bytes, waited %d ms)",
+                        index, #jdata, jwait or 0)
+                    if prefetch_state.kickoff then
+                        prefetch_state.kickoff(index + prefetch_state.direction)
+                    end
+                    return jdata, "join"
+                else
+                    log("page %d: prefetch join aborted (%s after %d ms), fetching foreground",
+                        index, tostring(jerr), jwait or 0)
+                end
+            end
         end
         -- Foreground misses take priority over speculative network work.
         cancelLanes()
@@ -2300,6 +2392,12 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
             end
         end
         return data, data and "net" or nil, fetch_err
+    end
+
+    -- Offload gamma LUT into the background Predecode child only when Auto-Crop
+    -- is disabled (Auto-Crop must sample raw untoned margins before darkening).
+    local function predecodeGamma()
+        return G_reader_settings:isTrue(AUTOCROP_KEY) and DARKEN_DEFAULT or gammaValue()
     end
 
     local function renderPageData(data, index, half, rotated)
@@ -2348,7 +2446,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
             and viewer and viewer.width and viewer.img_container_h
             and viewer.width > 0 and viewer.img_container_h > 0)
             and { w = viewer.width, h = viewer.img_container_h } or nil
-        local pre_bb = predecoder:take(index, want_split, log)
+        local pre_bb, pre_gamma = predecoder:take(index, want_split, log, predecodeGamma())
         if not pre_bb then
             local mem = Perf.memoryStatus()
             local under_pressure = (mem and (mem.avail_kb < 160 * 1024 or mem.rss_kb > 140 * 1024))
@@ -2358,10 +2456,10 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
             end
         end
         local function attempt()
-            local supplied = pre_bb
-            pre_bb = nil
+            local supplied, supplied_gamma = pre_bb, pre_gamma
+            pre_bb, pre_gamma = nil, nil
             local ok, bb, spread, failure = pcall(renderSlot, data, index, half, rotated,
-                crop_cache, half_crop_cache, stashHalf, supplied, exact_fit)
+                crop_cache, half_crop_cache, stashHalf, supplied, exact_fit, supplied_gamma)
             if ok then return bb, spread, failure end
             if supplied then pcall(supplied.free, supplied) end
             local kind, detail = Image.errorKind(bb)
@@ -2541,8 +2639,14 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                 if kept then stashPage(src - 1, kept) end
             end
             displayed_source = src
+            local prep_ms = elapsedMs(started)
+            prefetch_state.page_stats = {
+                src = src, w = bbs[1]:getWidth(), h = bbs[1]:getHeight(),
+                source = source or "mem", prep_ms = prep_ms,
+                display_ms = nil, prescaled = false, scaled = false,
+            }
             log("page %d: ready in %d ms via %s as %dx%d%s", key,
-                elapsedMs(started), source, bbs[1]:getWidth(), bbs[1]:getHeight(),
+                prep_ms, source, bbs[1]:getWidth(), bbs[1]:getHeight(),
                 spread and string.format(" (half %d of sheet %d)", half, src) or "")
             return bbs[1]
         end
@@ -2586,8 +2690,14 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         end
 
         displayed_source = wanted[#wanted]
+        local prep_ms = elapsedMs(started)
+        prefetch_state.page_stats = {
+            src = displayed_source, w = composite:getWidth(), h = composite:getHeight(),
+            source = source or "mem", prep_ms = prep_ms,
+            display_ms = nil, prescaled = false, scaled = false,
+        }
         log("spread %d (%s): ready in %d ms via %s as %dx%d", key,
-            table.concat(wanted, ","), elapsedMs(started), source,
+            table.concat(wanted, ","), prep_ms, source,
             composite:getWidth(), composite:getHeight())
         return composite
     end})
@@ -2627,7 +2737,15 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
             if this.rotated and this._image_wg then
                 this._image_wg.rotation_angle = G_reader_settings:isTrue(ROTATE_CCW_KEY) and 270 or 90
             end
-            Perf.prepareWidget(this._image_wg, log, now, takePrescaled, savePrescaled)
+            Perf.prepareWidget(this._image_wg, log, now, takePrescaled, savePrescaled,
+                function(display_ms, used_prescaled, did_scale)
+                    local st = prefetch_state.page_stats
+                    if st then
+                        st.display_ms = display_ms
+                        st.prescaled = used_prescaled
+                        st.scaled = did_scale
+                    end
+                end)
         end,
     }
     -- Rendering the resume slot above taught learnSlots how many screens this
@@ -3322,6 +3440,9 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         if not cur then return end
         local next_slot = cur + prefetch_state.direction
         if next_slot < 1 or next_slot > slotCount() then return end
+        if prescaled_cache.pending and prescaled_cache.pending.slot ~= next_slot then
+            cancelPendingPrescale()
+        end
         local rotated = isRotated()
         local angle = rotated and (G_reader_settings:isTrue(ROTATE_CCW_KEY) and 270 or 90) or 0
         local next_src, next_half = sourceOfSlot(next_slot)
@@ -3338,9 +3459,10 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
             local data = cache[next_idx]
             if not data then return end
             local want_split = splitOn() and not rotated and next_half ~= nil
-            local pre_ok, pre_state = predecoder:matches(next_idx, want_split)
-            local is_large = require("opdsforcomic_image").isLarge(data)
-            if is_large and pre_state ~= "ready" then
+            local pre_ok, pre_state = predecoder:matches(next_idx, want_split, predecodeGamma())
+            local Image = require("opdsforcomic_image")
+            local should_pre = (Image.shouldPredecode or Image.isLarge)(data)
+            if should_pre and not predecoder.disabled and pre_state ~= "ready" then
                 if not pre_ok then armPredecode(0.05) end
                 return
             end
@@ -3375,24 +3497,81 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         if hasPrescaled(next_slot, next_src, sw, sh, want_tw, want_th, angle, rtlReading(), rotated, splitOn()) then
             return
         end
+        local rtl, spl = rtlReading(), splitOn()
+        local pend = prescaled_cache.pending
+        if pend then
+            if pend.slot == next_slot and pend.src == next_src and pend.src_bb == bb
+                and pend.src_w == sw and pend.src_h == sh
+                and pend.tw == want_tw and pend.th == want_th and pend.angle == angle
+                and pend.rtl == rtl and pend.rotated == rotated and pend.split == spl then
+                local done = pend.scaler:step()
+                pend.ticks = pend.ticks + 1
+                if not done then
+                    armPrewarm(0.01)
+                    return
+                end
+                prescaled_cache.pending = nil
+                local scaled = pend.scaler:finish()
+                if scaled then
+                    storePrescaled({
+                        slot = pend.slot, src = pend.src,
+                        src_w = pend.src_w, src_h = pend.src_h,
+                        tw = pend.tw, th = pend.th, angle = pend.angle,
+                        rtl = pend.rtl, rotated = pend.rotated, split = pend.split,
+                        bb = scaled,
+                    })
+                    log("prewarm: prescaled slot %d -> %dx%d in %d ms (%d ticks)",
+                        pend.slot, pend.tw, pend.th, elapsedMs(pend.started), pend.ticks)
+                end
+                return
+            else
+                cancelPendingPrescale()
+            end
+        end
         local started = now()
-        local scaled, tw, th = Perf.prescaleBuffer(bb, avail_w, avail_h, is_rot_angle)
+        local scaler, tw, th = Perf.createPrescaler(bb, avail_w, avail_h, is_rot_angle)
+        if scaler then
+            local done = scaler:step()
+            if not done then
+                prescaled_cache.pending = {
+                    slot = next_slot, src = next_src, src_bb = bb,
+                    src_w = sw, src_h = sh, tw = tw, th = th, angle = angle,
+                    rtl = rtl, rotated = rotated, split = spl,
+                    scaler = scaler, started = started, ticks = 1,
+                }
+                armPrewarm(0.01)
+                return
+            end
+            local scaled = scaler:finish()
+            if scaled then
+                storePrescaled({
+                    slot = next_slot, src = next_src,
+                    src_w = sw, src_h = sh, tw = tw, th = th, angle = angle,
+                    rtl = rtl, rotated = rotated, split = spl,
+                    bb = scaled,
+                })
+                log("prewarm: prescaled slot %d -> %dx%d in %d ms (1 tick)",
+                    next_slot, tw, th, elapsedMs(started))
+            end
+            return
+        end
+        local scaled, stw, sth = Perf.prescaleBuffer(bb, avail_w, avail_h, is_rot_angle)
         if scaled then
             storePrescaled({
                 slot = next_slot,
                 src = next_src,
                 src_w = sw,
                 src_h = sh,
-                tw = tw,
-                th = th,
+                tw = stw,
+                th = sth,
                 angle = angle,
-                rtl = rtlReading(),
+                rtl = rtl,
                 rotated = rotated,
-                split = splitOn(),
+                split = spl,
                 bb = scaled,
             })
             log("prewarm: prescaled slot %d -> %dx%d in %d ms",
-                next_slot, tw, th, elapsedMs(started))
+                next_slot, stw, sth, elapsedMs(started))
         end
     end
 
@@ -3491,12 +3670,13 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                     if not data then
                         if offset <= 1 then return end
                     else
-                        local matched, mstate = predecoder:matches(next_index, want_split)
+                        local want_gamma = predecodeGamma()
+                        local matched, mstate = predecoder:matches(next_index, want_split, want_gamma)
                         if matched then
                             if mstate == "inflight" then return end
                             -- Already decoded in the 2-slot predecoder cache; keep
                             -- scanning so offset+1 can also be predecoded ahead.
-                        elseif Image.isLarge(data) then
+                        elseif (Image.shouldPredecode or Image.isLarge)(data) then
                             local exact_fit = (not G_reader_settings:isTrue(AUTOCROP_KEY)
                                 and not require("opdsforcomic_panel").isEnabled()
                                 and viewer and viewer.width and viewer.img_container_h
@@ -3511,7 +3691,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                                     kind = tostring(reason or "decode"),
                                     retry_at = now() + 10,
                                 }
-                            end, exact_fit)
+                            end, exact_fit, want_gamma)
                             return
                         end
                     end
@@ -4095,6 +4275,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                                 -- pixels now, so re-measuring them here would
                                 -- only spend that time a second time.
                                 dropStash()
+                                predecoder:dropAll()
                                 reloadCurrentPage("darken")
                             end,
                         })
@@ -4145,10 +4326,60 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     do
         local TextWidget = require("ui/widget/textwidget")
         local VerticalGroup = require("ui/widget/verticalgroup")
+        local InputContainer = require("ui/widget/container/inputcontainer")
+        local GestureRange = require("ui/gesturerange")
         local Font = require("ui/font")
         local Size = require("ui/size")
         formatStatus = function()
             return string.format("%d / %d", currentSourcePage() or 1, count)
+        end
+        local function formatPageStatsDialog()
+            local cur = currentSourcePage() or 1
+            local st = prefetch_state.page_stats
+            local lines = {
+                L(string.format("Page %d / %d", cur, count),
+                    string.format("第 %d / %d 页", cur, count)),
+            }
+            if st and st.src == cur then
+                local function fmtMs(ms)
+                    if not ms then return "-" end
+                    if ms >= 1000 then return string.format("%.2f s", ms / 1000) end
+                    return string.format("%d ms", ms)
+                end
+                local src_label = st.source == "stash" and L("Decoded stash", "已解码缓存")
+                    or st.source == "join" and L("Prefetch join", "后台预取接力")
+                    or st.source == "disk" and L("Disk cache", "磁盘缓存")
+                    or st.source == "net" and L("Network fetch", "网络拉取")
+                    or L("Memory raw", "内存原图解码")
+                lines[#lines + 1] = L(
+                    string.format("Size: %d x %d", st.w or 0, st.h or 0),
+                    string.format("分辨率：%d × %d", st.w or 0, st.h or 0))
+                lines[#lines + 1] = L(
+                    string.format("Load: %s (%s)", src_label, fmtMs(st.prep_ms)),
+                    string.format("加载：%s（%s）", src_label, fmtMs(st.prep_ms)))
+                if st.display_ms ~= nil then
+                    local disp_label = st.prescaled and L("Prescaled hit", "预缩放命中")
+                        or st.scaled and L("Live scale", "实时缩放")
+                        or L("1:1 native", "原图直出")
+                    lines[#lines + 1] = L(
+                        string.format("Render: %s (%s)", disp_label, fmtMs(st.display_ms)),
+                        string.format("渲染：%s（%s）", disp_label, fmtMs(st.display_ms)))
+                end
+            end
+            lines[#lines + 1] = L(
+                string.format("Cache: prescaled %d/%d, raw %.1f MB",
+                    #prescaled_cache, PRESCALED_MAX_SLOTS, cache_bytes / (1024 * 1024)),
+                string.format("缓存：预缩放 %d/%d · 原图 %.1f MB",
+                    #prescaled_cache, PRESCALED_MAX_SLOTS, cache_bytes / (1024 * 1024)))
+            local mem = Perf.memoryStatus()
+            if mem then
+                lines[#lines + 1] = L(
+                    string.format("RAM: RSS %d MB / Avail %d MB",
+                        math.floor(mem.rss_kb / 1024), math.floor(mem.avail_kb / 1024)),
+                    string.format("内存：已用 %d MB / 可用 %d MB",
+                        math.floor(mem.rss_kb / 1024), math.floor(mem.avail_kb / 1024)))
+            end
+            return table.concat(lines, "\n")
         end
         status_text = TextWidget:new{
             text = formatStatus(),
@@ -4156,8 +4387,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
             max_width = viewer.width - 2 * viewer.button_padding,
         }
         viewer._status_text = status_text
-        viewer.button_container = VerticalGroup:new{
-            align = "center",
+        local status_holder = InputContainer:new{
             CenterContainer:new{
                 dimen = Geom:new{
                     w = viewer.width,
@@ -4165,6 +4395,28 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                 },
                 status_text,
             },
+        }
+        status_holder.ges_events = {
+            HoldPageStatus = {
+                GestureRange:new{
+                    ges = "hold",
+                    range = function()
+                        return (viewer.buttons_visible and status_holder.dimen)
+                            or Geom:new{ x = 0, y = 0, w = 0, h = 0 }
+                    end,
+                },
+            },
+        }
+        status_holder.onHoldPageStatus = function()
+            UIManager:show(InfoMessage:new{
+                text = formatPageStatsDialog(),
+                show_icon = false,
+            })
+            return true
+        end
+        viewer.button_container = VerticalGroup:new{
+            align = "center",
+            status_holder,
             CenterContainer:new{
                 dimen = Geom:new{
                     w = viewer.width,

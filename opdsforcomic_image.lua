@@ -81,6 +81,24 @@ function Image.isLarge(data)
     return w * h * scale > 8 * 1024 * 1024
 end
 
+-- Medium-to-large pages decode in the background Predecode child process so
+-- 150-450 ms decodes never stall the UI thread during idle prewarm:
+--   * PNG / WebP >= 1 Mpx (higher decode cost per pixel)
+--   * JPEG / other >= 1.5 Mpx
+-- Tiny thumbnails below those thresholds still decode inline in < 50 ms.
+-- Keeps Image.isLarge untouched (> 8 Mpx) so Lowmem routing is unchanged.
+function Image.shouldPredecode(data)
+    if Image.isLarge(data) then return true end
+    local w, h = Image.dimensions(data)
+    if not w or not h then return false end
+    local pixels = w * h
+    if (data:sub(1, 8) == "\137PNG\13\10\26\10")
+        or (data:sub(1, 4) == "RIFF" and data:sub(9, 12) == "WEBP") then
+        return pixels >= 1024 * 1024
+    end
+    return pixels >= 1536 * 1024
+end
+
 local function getBackend()
     if backend then return backend end
     local ffi = require("ffi")
@@ -202,6 +220,35 @@ function Image.decode(data, log, is_split, exact_fit)
             if mono and not has_alpha then
                 output = BB.new(view:getWidth(), view:getHeight(), BB.TYPE_BB8)
                 output:blitFrom(view, 0, 0, 0, 0, view:getWidth(), view:getHeight())
+                -- Downscale oversized monochrome WebPs (> output budget) so they
+                -- fit inside Predecode / stash budgets (<= 10 MiB) just like
+                -- oversized PNG/JPEG pages instead of bypassing every cache.
+                local ok_lm, Lowmem = pcall(require, "opdsforcomic_lowmem")
+                local ok_pf, Perf = pcall(require, "opdsforcomic_perf")
+                if ok_lm and Lowmem and ok_pf and Perf and Perf.scaleBlitBufferFast then
+                    local vw, vh = output:getWidth(), output:getHeight()
+                    local spread_webp = is_split and vw > vh * 1.15
+                    local budget = spread_webp and (Lowmem.OUTPUT_BYTES * 2) or Lowmem.OUTPUT_BYTES
+                    if vw * vh > budget then
+                        local tw, th
+                        if exact_fit and exact_fit.w and exact_fit.h then
+                            tw, th = Lowmem.exactFitTarget(vw, vh, spread_webp, exact_fit.w, exact_fit.h, budget)
+                        else
+                            tw, th = Lowmem.targetSize(vw, vh, 1, budget)
+                        end
+                        if tw < vw or th < vh then
+                            local scaled = Perf.scaleBlitBufferFast(output, tw, th)
+                            if scaled and scaled ~= output then
+                                output:free()
+                                output = scaled
+                                if log then
+                                    log("lowmem: WebP %dx%d -> %dx%d, %d px of %d budget",
+                                        vw, vh, tw, th, tw * th, budget)
+                                end
+                            end
+                        end
+                    end
+                end
             else
                 output = view:copy()
             end
