@@ -51,17 +51,89 @@ function Perf.hasSystemRam(need_bytes)
     return st.avail_kb * 1024 >= need_bytes, st
 end
 
--- What one decoded picture may weigh. A 4000x3000 scan reduces to 3344x2508 of
--- greyscale = 8,386,752 bytes, so the former 8 MiB (8,388,608) left 1,856
--- bytes of headroom: it admitted the page but no second one, and the reader
--- paid a full re-decode every time they turned back (1.0 s, measured on a
--- Kobo with a 4000x3000 chapter). 10 MiB keeps the arithmetic honest for that
--- class of page and still stays far below what the 512 MB device can spare.
+-- Adaptive memory and cache budgets. Monochrome 512 MB readers (1 byte/px BB8)
+-- keep the proven tight budgets; color screens (3-4 bytes/px RGB24/RGB32, such
+-- as the 1 GB Kobo Libra Colour) scale byte caps proportionally so color pages
+-- still hit Predecode, decoded stash, and the 6-slot prescaled LRU instead of
+-- being rejected by 4 MiB / 10 MiB monochrome ceilings.
 local STASH_ENTRY_MAX_BYTES = 10 * 1024 * 1024
+local cached_budgets
+
+function Perf.budgets(override_color, override_total_kb)
+    if override_color == nil and override_total_kb == nil and cached_budgets then
+        return cached_budgets
+    end
+    local is_color
+    if override_color ~= nil then
+        is_color = override_color and true or false
+    else
+        local ok_d, Device = pcall(require, "device")
+        is_color = ok_d and Device and Device.hasColorScreen and Device:hasColorScreen() and true or false
+    end
+    local total_kb = override_total_kb
+    if total_kb == nil then
+        local st = Perf.memoryStatus()
+        total_kb = st and st.total_kb or 0
+    end
+    local MB = 1024 * 1024
+    local b
+    if not is_color then
+        b = {
+            is_color = false,
+            stash_entry_max = STASH_ENTRY_MAX_BYTES,
+            stash_total_max = 20 * MB,
+            prescaled_max_slots = 6,
+            prescaled_max_bytes = 16 * MB,
+            prescaled_entry_max = 4 * MB,
+            predecode_max_bytes = 10 * MB,
+            predecode_ready_max = 16 * MB,
+            reclaim_rss_kb = 140 * 1024,
+            predecode_rss_kb = 165 * 1024,
+            kickoff_rss_kb = 170 * 1024,
+            prefetch_rss_kb = 175 * 1024,
+        }
+    elseif total_kb >= 768 * 1024 or total_kb == 0 then
+        -- 1 GB+ color e-readers (Kobo Libra/Clara Colour, Android, Desktop).
+        b = {
+            is_color = true,
+            stash_entry_max = 24 * MB,
+            stash_total_max = 60 * MB,
+            prescaled_max_slots = 6,
+            prescaled_max_bytes = 48 * MB,
+            prescaled_entry_max = 10 * MB,
+            predecode_max_bytes = 24 * MB,
+            predecode_ready_max = 48 * MB,
+            reclaim_rss_kb = 300 * 1024,
+            predecode_rss_kb = 340 * 1024,
+            kickoff_rss_kb = 360 * 1024,
+            prefetch_rss_kb = 380 * 1024,
+        }
+    else
+        -- 512 MB color e-reader: conservative 3-channel headroom.
+        b = {
+            is_color = true,
+            stash_entry_max = 16 * MB,
+            stash_total_max = 32 * MB,
+            prescaled_max_slots = 6,
+            prescaled_max_bytes = 28 * MB,
+            prescaled_entry_max = 9 * MB,
+            predecode_max_bytes = 16 * MB,
+            predecode_ready_max = 28 * MB,
+            reclaim_rss_kb = 165 * 1024,
+            predecode_rss_kb = 190 * 1024,
+            kickoff_rss_kb = 200 * 1024,
+            prefetch_rss_kb = 205 * 1024,
+        }
+    end
+    if override_color == nil and override_total_kb == nil then
+        cached_budgets = b
+    end
+    return b
+end
 
 function Perf.canStash(bb)
     -- Leave room for the next decode instead of duplicating a huge whole sheet.
-    return bb.stride * bb.h <= STASH_ENTRY_MAX_BYTES
+    return bb.stride * bb.h <= Perf.budgets().stash_entry_max
 end
 
 -- Use the same luminance conversion as Blitbuffer's final grayscale blit.
@@ -97,6 +169,7 @@ end
 -- 0.5x, and yields to touch/remote events every ~16-20 ms via step().
 local FAST_SCALE_MIN_FACTOR = 0.125
 local PRESCALE_PIXELS_PER_TICK = 400000
+local COLOR_PIXELS_PER_TICK = 150000
 Perf.FAST_SCALE_MIN_FACTOR = FAST_SCALE_MIN_FACTOR
 
 local _ok_bit, _bit = pcall(require, "bit")
@@ -292,8 +365,11 @@ function Perf.createGrayScaler(source, tw, th)
     if not ok_bb or not BB or not BB.TYPE_BB8 or source:getType() ~= BB.TYPE_BB8 then
         return nil
     end
+    local spitch = tonumber(source.stride)
+    if not spitch or spitch < sw then return nil end
     local ok_alloc, dst = pcall(BB.new, tw, th, BB.TYPE_BB8)
-    if not ok_alloc or not dst or type(dst.data) ~= "cdata" then
+    if not ok_alloc or not dst or type(dst.data) ~= "cdata"
+        or not tonumber(dst.stride) or tonumber(dst.stride) < tw then
         if dst and dst.free then pcall(dst.free, dst) end
         return nil
     end
@@ -336,10 +412,233 @@ function Perf.createGrayScaler(source, tw, th)
     }, GrayScaler)
 end
 
---- Scales a BlitBuffer using the fast FFI 2-pass grayscale bilinear path when
---- eligible (TYPE_BB8, factor >= 0.5), falling back to MuPDF otherwise.
+--- Streaming k-box (k=1,2,4) + 2-pass fixed-point bilinear downscaler for
+--- TYPE_BBRGB24 (bpp=3) and TYPE_BBRGB32 (bpp=4) color BlitBuffers so color
+--- e-readers (e.g. Kobo Libra Colour) get non-blocking ~15-20 ms/tick prescaling
+--- instead of synchronous 200-500 ms MuPDF RGB scaling on the UI thread.
+local function box2x2ColorRow(r0, r1, out, hw, bpp)
+    for x = 0, hw - 1 do
+        local sx0 = x * 2 * bpp
+        local sx1 = sx0 + bpp
+        local dx = x * bpp
+        out[dx]     = _rshift(r0[sx0]     + r0[sx1]     + r1[sx0]     + r1[sx1]     + 2, 2)
+        out[dx + 1] = _rshift(r0[sx0 + 1] + r0[sx1 + 1] + r1[sx0 + 1] + r1[sx1 + 1] + 2, 2)
+        out[dx + 2] = _rshift(r0[sx0 + 2] + r0[sx1 + 2] + r1[sx0 + 2] + r1[sx1 + 2] + 2, 2)
+        if bpp == 4 then
+            out[dx + 3] = _rshift(r0[sx0 + 3] + r0[sx1 + 3] + r1[sx0 + 3] + r1[sx1 + 3] + 2, 2)
+        end
+    end
+end
+
+local function box4x4ColorRow(sp, spitch, out, hw, bpp)
+    local r0 = sp
+    local r1 = r0 + spitch
+    local r2 = r1 + spitch
+    local r3 = r2 + spitch
+    for x = 0, hw - 1 do
+        local b0 = x * 4 * bpp
+        local b1, b2, b3 = b0 + bpp, b0 + bpp * 2, b0 + bpp * 3
+        local dx = x * bpp
+        for c = 0, bpp - 1 do
+            local s = r0[b0 + c] + r0[b1 + c] + r0[b2 + c] + r0[b3 + c]
+                    + r1[b0 + c] + r1[b1 + c] + r1[b2 + c] + r1[b3 + c]
+                    + r2[b0 + c] + r2[b1 + c] + r2[b2 + c] + r2[b3 + c]
+                    + r3[b0 + c] + r3[b1 + c] + r3[b2 + c] + r3[b3 + c]
+            out[dx + c] = _rshift(s + 8, 4)
+        end
+    end
+end
+
+local function hinterpColorRow(sr, out, xi, xf, dw, bpp)
+    for x = 0, dw - 1 do
+        local i0 = xi[x] * bpp
+        local i1 = i0 + bpp
+        local wx = xf[x]
+        local o = x * bpp
+        local r0 = sr[i0];     out[o]     = r0 * 128 + (sr[i1]     - r0) * wx
+        local g0 = sr[i0 + 1]; out[o + 1] = g0 * 128 + (sr[i1 + 1] - g0) * wx
+        local b0 = sr[i0 + 2]; out[o + 2] = b0 * 128 + (sr[i1 + 2] - b0) * wx
+        if bpp == 4 then
+            local a0 = sr[i0 + 3]; out[o + 3] = a0 * 128 + (sr[i1 + 3] - a0) * wx
+        end
+    end
+end
+
+local function fetchHinterpColorRow(sp, spitch, ey, out, xi, xf, dw, k, box_row, ew, bpp)
+    if k == 1 then
+        hinterpColorRow(sp + ey * spitch, out, xi, xf, dw, bpp)
+    elseif k == 2 then
+        local r0 = sp + (ey * 2) * spitch
+        box2x2ColorRow(r0, r0 + spitch, box_row, ew, bpp)
+        hinterpColorRow(box_row, out, xi, xf, dw, bpp)
+    else
+        box4x4ColorRow(sp + (ey * 4) * spitch, spitch, box_row, ew, bpp)
+        hinterpColorRow(box_row, out, xi, xf, dw, bpp)
+    end
+end
+
+local function vinterpColorRow(h0, h1, dr, wy1, dw, bpp)
+    local total = dw * bpp
+    local total4 = _band(total, -4)
+    for i = 0, total4 - 1, 4 do
+        local t0 = h0[i];     dr[i]     = _rshift(t0 * 128 + (h1[i]     - t0) * wy1 + 8192, 14)
+        local t1 = h0[i + 1]; dr[i + 1] = _rshift(t1 * 128 + (h1[i + 1] - t1) * wy1 + 8192, 14)
+        local t2 = h0[i + 2]; dr[i + 2] = _rshift(t2 * 128 + (h1[i + 2] - t2) * wy1 + 8192, 14)
+        local t3 = h0[i + 3]; dr[i + 3] = _rshift(t3 * 128 + (h1[i + 3] - t3) * wy1 + 8192, 14)
+    end
+    for i = total4, total - 1 do
+        local t = h0[i]
+        dr[i] = _rshift(t * 128 + (h1[i] - t) * wy1 + 8192, 14)
+    end
+end
+
+local ColorScaler = {}
+ColorScaler.__index = ColorScaler
+
+function ColorScaler:step(max_rows)
+    if not self.dst or not self.src or self.src.data == nil then return true end
+    if self.y >= self.dh then return true end
+    local rows = max_rows or self.rows_per_tick
+    local y_end = self.y + rows
+    if y_end > self.dh then y_end = self.dh end
+    local sp, dp, spitch, dpitch = self.sp, self.dp, self.spitch, self.dpitch
+    local xi, xf, dw = self.xi, self.xf, self.dw
+    local h0, h1, cy0, cy1 = self.h0, self.h1, self.cy0, self.cy1
+    local max_sy, scale_y, sy1_max = self.max_sy, self.scale_y, self.sy1_max
+    local k, box_row, ew, bpp = self.box_k, self.box_row, self.ew, self.bpp
+    for y = self.y, y_end - 1 do
+        local fy = (y + 0.5) * scale_y - 0.5
+        if fy < 0 then fy = 0 end
+        local iy = math.floor(fy)
+        local ffrac = fy - iy
+        if iy > max_sy then iy = max_sy; ffrac = 1.0 end
+        local iy1 = iy + 1
+        if iy1 > sy1_max then iy1 = sy1_max end
+        local wy1 = math.floor(ffrac * 128 + 0.5)
+        if iy ~= cy0 then
+            if iy == cy1 then
+                h0, h1 = h1, h0
+                cy0 = iy
+                fetchHinterpColorRow(sp, spitch, iy1, h1, xi, xf, dw, k, box_row, ew, bpp)
+                cy1 = iy1
+            else
+                fetchHinterpColorRow(sp, spitch, iy, h0, xi, xf, dw, k, box_row, ew, bpp)
+                cy0 = iy
+                fetchHinterpColorRow(sp, spitch, iy1, h1, xi, xf, dw, k, box_row, ew, bpp)
+                cy1 = iy1
+            end
+        end
+        vinterpColorRow(h0, h1, dp + y * dpitch, wy1, dw, bpp)
+    end
+    self.h0, self.h1, self.cy0, self.cy1 = h0, h1, cy0, cy1
+    self.y = y_end
+    return self.y >= self.dh
+end
+
+function ColorScaler:finish()
+    if not self.dst then return nil end
+    if self.y < self.dh then
+        if not self.src or self.src.data == nil then
+            self:free()
+            return nil
+        end
+        self:step(self.dh - self.y)
+    end
+    local out = self.dst
+    self.dst = nil
+    self.src = nil
+    return out
+end
+
+function ColorScaler:free()
+    if self.dst then
+        self.dst:free()
+        self.dst = nil
+    end
+    self.src = nil
+end
+
+function Perf.createColorScaler(source, tw, th)
+    if not _ok_ffi or not _ok_bit then return nil end
+    if not source or type(source.data) ~= "cdata" or not source.stride or not source.getType then
+        return nil
+    end
+    local sw, sh = source:getWidth(), source:getHeight()
+    if not sw or not sh or sw < 2 or sh < 2 or not tw or not th or tw < 1 or th < 1 then
+        return nil
+    end
+    if tw >= sw and th >= sh then return nil end
+    local min_f = math.min(tw / sw, th / sh)
+    if min_f < FAST_SCALE_MIN_FACTOR then return nil end
+    local ok_bb, BB = pcall(require, "ffi/blitbuffer")
+    if not ok_bb or not BB then return nil end
+    local kind = source:getType()
+    local bpp
+    if BB.TYPE_BBRGB24 and kind == BB.TYPE_BBRGB24 then
+        bpp = 3
+    elseif BB.TYPE_BBRGB32 and kind == BB.TYPE_BBRGB32 then
+        bpp = 4
+    else
+        return nil
+    end
+    local k = 1
+    if min_f < 0.25 and sw >= 8 and sh >= 8 then
+        k = 4
+    elseif min_f < 0.5 and sw >= 4 and sh >= 4 then
+        k = 2
+    end
+    local ew, eh = math.floor(sw / k), math.floor(sh / k)
+    if ew < 2 or eh < 2 then return nil end
+    local spitch = tonumber(source.stride)
+    if not spitch or spitch < sw * bpp then return nil end
+    local ok_alloc, dst = pcall(BB.new, tw, th, kind)
+    if not ok_alloc or not dst or type(dst.data) ~= "cdata"
+        or not tonumber(dst.stride) or tonumber(dst.stride) < tw * bpp then
+        if dst and dst.free then pcall(dst.free, dst) end
+        return nil
+    end
+    local xi = _ffi.new("int32_t[?]", tw)
+    local xf = _ffi.new("uint8_t[?]", tw)
+    local max_sx = ew - 2
+    local scale_x = ew / tw
+    for x = 0, tw - 1 do
+        local fx = (x + 0.5) * scale_x - 0.5
+        if fx < 0 then fx = 0 end
+        local ix = math.floor(fx)
+        local frac = fx - ix
+        if ix > max_sx then ix = max_sx; frac = 1.0 end
+        xi[x] = ix
+        xf[x] = math.floor(frac * 128 + 0.5)
+    end
+    return setmetatable({
+        src = source,
+        dst = dst,
+        sp = _ffi.cast("uint8_t*", source.data),
+        dp = _ffi.cast("uint8_t*", dst.data),
+        spitch = tonumber(source.stride),
+        dpitch = tonumber(dst.stride),
+        bpp = bpp,
+        sw = sw, sh = sh, ew = ew, eh = eh,
+        box_k = k,
+        box_row = (k > 1) and _ffi.new("uint8_t[?]", ew * bpp) or nil,
+        dw = tw, dh = th,
+        xi = xi, xf = xf,
+        h0 = _ffi.new("uint16_t[?]", tw * bpp),
+        h1 = _ffi.new("uint16_t[?]", tw * bpp),
+        cy0 = -1, cy1 = -1,
+        max_sy = eh - 2,
+        sy1_max = eh - 1,
+        scale_y = eh / th,
+        rows_per_tick = math.max(24, math.floor(COLOR_PIXELS_PER_TICK / (tw * k))),
+        y = 0,
+    }, ColorScaler)
+end
+
+--- Scales a BlitBuffer using the fast FFI k-box + 2-pass bilinear path when
+--- eligible (TYPE_BB8, TYPE_BBRGB24, or TYPE_BBRGB32, factor >= 0.125),
+--- falling back to MuPDF otherwise.
 function Perf.scaleBlitBufferFast(source, tw, th)
-    local scaler = Perf.createGrayScaler(source, tw, th)
+    local scaler = Perf.createGrayScaler(source, tw, th) or Perf.createColorScaler(source, tw, th)
     if scaler then
         local out = scaler:finish()
         if out then return out end
@@ -362,7 +661,8 @@ function Perf.createPrescaler(source, avail_w, avail_h, rotated)
     local factor = rotated and math.min(avail_w / h, avail_h / w) or math.min(avail_w / w, avail_h / h)
     if not factor or factor <= 0 or factor >= 1 then return nil end
     local tw, th = math.max(1, math.floor(w * factor)), math.max(1, math.floor(h * factor))
-    return Perf.createGrayScaler(source, tw, th), tw, th
+    local scaler = Perf.createGrayScaler(source, tw, th) or Perf.createColorScaler(source, tw, th)
+    return scaler, tw, th
 end
 
 -- Wrap only this widget. Its source remains full resolution for future zooms;
@@ -495,7 +795,8 @@ function Perf.joinHalves(left, right, left_meta, right_meta)
             return nil
         end
         local bpp = math.max(1, math.floor(left.stride / math.max(1, lw)))
-        if sw * bpp * sh > STASH_ENTRY_MAX_BYTES then return nil end
+        local max_entry = Perf.budgets().stash_entry_max
+        if sw * bpp * sh > max_entry then return nil end
         local out
         local ok = pcall(function()
             out = Blitbuffer.new(sw, sh, left:getType())
@@ -516,7 +817,7 @@ function Perf.joinHalves(left, right, left_meta, right_meta)
         return out
     end
     if left:getHeight() ~= right:getHeight()
-        or left.stride * left.h + right.stride * right.h > STASH_ENTRY_MAX_BYTES then
+        or left.stride * left.h + right.stride * right.h > Perf.budgets().stash_entry_max then
         return nil
     end
     local out
@@ -705,6 +1006,162 @@ function Perf.applyGamma8(bb, gamma_value)
         end
     end
     return bb
+end
+
+-- Cached lookup tables for Kaleido 3 color enhancement:
+--   1. Tone + S-curve contrast LUT: applies gamma (v^g) followed by a gentle
+--      endpoint-normalized sigmoid S-curve (0->0, 128->128, 255->255) scaled
+--      with (sat - 1.0) so dark lines stay crisp and highlights stay clean
+--      without crushing shadows or tinting neutral gray/white.
+--   2. Non-linear HSV Vibrance LUT: S_new = 1 - (1 - S)^p, where
+--      p = 1 + (sat - 1.0) * 1.4. Because S_new <= 1.0 mathematically for all
+--      S in [0, 1], already-saturated regions (e.g. fiery hair) taper smoothly
+--      instead of clipping channels to 0, while pastel colors gain clean
+--      subtractive CFA separation and stack smoothly with hardware G2.
+local inv255_lut
+local vib_lut_cache = {}
+local tone_scurve_lut_cache = {}
+
+local function getInv255Lut()
+    if inv255_lut then return inv255_lut end
+    inv255_lut = _ffi.new("uint32_t[256]")
+    inv255_lut[0] = 0
+    for mx = 1, 255 do
+        inv255_lut[mx] = math.floor((255 * 65536) / mx + 0.5)
+    end
+    return inv255_lut
+end
+
+local function getToneColorLut(gamma_value, sat_value)
+    local g = tonumber(gamma_value) or 1
+    local s = tonumber(sat_value) or 1
+    local sc = math.min(5.0, math.max(0, s - 1.0) * 4.5)
+    if sc < 0.01 then
+        return Perf.getGamma8Lut(g)
+    end
+    local key = math.floor(g * 1000 + 0.5) * 100000 + math.floor(sc * 1000 + 0.5)
+    local lut = tone_scurve_lut_cache[key]
+    if lut then return lut end
+    lut = _ffi.new("uint8_t[256]")
+    local sig0 = 1.0 / (1.0 + math.exp(sc * 0.5))
+    local sig_range = 1.0 / (1.0 + math.exp(-sc * 0.5)) - sig0
+    local has_g = math.abs(g - 1.0) >= 1e-3
+    for i = 0, 255 do
+        local v = i / 255.0
+        if has_g then v = math.pow(v, g) end
+        v = (1.0 / (1.0 + math.exp(-sc * (v - 0.5))) - sig0) / sig_range
+        local q = math.floor(v * 255.0 + 0.5)
+        if q < 0 then q = 0 elseif q > 255 then q = 255 end
+        lut[i] = q
+    end
+    tone_scurve_lut_cache[key] = lut
+    return lut
+end
+
+local function getVibranceLut(sat_value)
+    local key = math.floor((tonumber(sat_value) or 1) * 1000 + 0.5)
+    local lut = vib_lut_cache[key]
+    if lut then return lut end
+    lut = _ffi.new("uint16_t[256]")
+    local s = tonumber(sat_value) or 1
+    local p = 1.0 + math.max(0, s - 1.0) * 1.4
+    lut[0] = 256
+    for i = 1, 255 do
+        local sv = i / 255.0
+        local s_new = 1.0 - math.pow(1.0 - sv, p)
+        local m256 = math.floor((s_new / sv) * 256.0 + 0.5)
+        if m256 < 256 then m256 = 256 elseif m256 > 65535 then m256 = 65535 end
+        lut[i] = m256
+    end
+    vib_lut_cache[key] = lut
+    return lut
+end
+
+-- Fast single-pass FFI gamma/S-curve contrast LUT + Kaleido 3 non-linear HSV
+-- Vibrance boost for TYPE_BBRGB24 (bpp=3) and TYPE_BBRGB32 (bpp=4, preserving
+-- alpha and stride padding). Smooth chroma<=4..16 neutral guard keeps white
+-- bubbles, black line art, screentones, and warm scanned paper tint-free.
+function Perf.applyToneColorRGB(bb, gamma_value, sat_value, bpp)
+    if not bb then return nil end
+    local g = tonumber(gamma_value) or 1
+    local s = tonumber(sat_value) or 1
+    local has_gamma = math.abs(g - 1) >= 1e-3
+    local has_sat = s > 1.0 + 1e-3
+    if not has_gamma and not has_sat then return bb end
+    if not _ok_ffi then return nil end
+    local bw, bh, stride = bb:getWidth(), bb:getHeight(), tonumber(bb.stride)
+    if bw < 1 or bh < 1 then return bb end
+    if not bpp then
+        local ok_bb, BB = pcall(require, "ffi/blitbuffer")
+        local kind = bb.getType and bb:getType() or nil
+        if ok_bb and BB and kind == BB.TYPE_BBRGB32 then
+            bpp = 4
+        elseif ok_bb and BB and kind == BB.TYPE_BBRGB24 then
+            bpp = 3
+        else
+            return nil
+        end
+    end
+    if bpp ~= 3 and bpp ~= 4 then return nil end
+    local row_bytes = bw * bpp
+    if not stride or stride < row_bytes then return nil end
+    local base = _ffi.cast("uint8_t*", bb.data)
+
+    if not has_sat then
+        local lut = Perf.getGamma8Lut(g)
+        for y = 0, bh - 1 do
+            local row = base + y * stride
+            for i = 0, row_bytes - 1, bpp do
+                row[i]     = lut[row[i]]
+                row[i + 1] = lut[row[i + 1]]
+                row[i + 2] = lut[row[i + 2]]
+            end
+        end
+        return bb
+    end
+
+    local bit = require("bit")
+    local rshift = bit.rshift
+    local inv255 = getInv255Lut()
+    local vib_lut = getVibranceLut(s)
+    local lut = getToneColorLut(g, s)
+    for y = 0, bh - 1 do
+        local row = base + y * stride
+        for i = 0, row_bytes - 1, bpp do
+            local r, g0, b = lut[row[i]], lut[row[i + 1]], lut[row[i + 2]]
+            local mx = r
+            if g0 > mx then mx = g0 end
+            if b > mx then mx = b end
+            local mn = r
+            if g0 < mn then mn = g0 end
+            if b < mn then mn = b end
+            local chroma = mx - mn
+            if chroma > 4 then
+                local s_idx = rshift(chroma * inv255[mx] + 32768, 16)
+                if s_idx > 255 then s_idx = 255 end
+                local m256 = vib_lut[s_idx]
+                if chroma < 16 then
+                    m256 = 256 + math.floor((m256 - 256) * (chroma - 4) / 12)
+                end
+                local nr = mx - rshift((mx - r) * m256 + 128, 8)
+                local ng = mx - rshift((mx - g0) * m256 + 128, 8)
+                local nb = mx - rshift((mx - b) * m256 + 128, 8)
+                if nr < 0 then nr = 0 end
+                if ng < 0 then ng = 0 end
+                if nb < 0 then nb = 0 end
+                row[i], row[i + 1], row[i + 2] = nr, ng, nb
+            else
+                row[i], row[i + 1], row[i + 2] = r, g0, b
+            end
+        end
+    end
+    return bb
+end
+
+-- Fast 256-byte FFI LUT gamma curve for TYPE_BBRGB24 (bpp=3) and TYPE_BBRGB32
+-- (bpp=4, preserving alpha channel intact). Delegates to applyToneColorRGB.
+function Perf.applyGammaRGB(bb, gamma_value, bpp)
+    return Perf.applyToneColorRGB(bb, gamma_value, 1.0, bpp)
 end
 
 return Perf

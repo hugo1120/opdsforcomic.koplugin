@@ -676,16 +676,30 @@ local function gammaValue()
     return v
 end
 
+--- Color saturation multiplier k (1.0 = untouched, up to 2.5 in 0.1 steps)
+--- for color e-ink screens such as Kaleido 3. Always 1.0 on monochrome readers.
+local function saturationValue()
+    local Device = require("device")
+    if not (Device and Device.hasColorScreen and Device:hasColorScreen()) then
+        return 1.0
+    end
+    local v = G_reader_settings:readSetting("opdsforcomic_saturation", 1.0)
+    if type(v) ~= "number" or v < 1.0 then return 1.0 end
+    if v > 2.5 then return 2.5 end
+    return math.floor(v * 10 + 0.5) / 10
+end
+
 --- Assigned the real FFI implementation below -- after renderSlot on purpose,
 --- so the render path stays testable without a device; a test injects a mock.
 local darkenBuffer = nil
 
---- Applies the curve to a freshly decoded sheet, in place. Returns the sheet
---- unchanged (nil for "nothing happened" so the caller can tell) when the
---- backer cannot run. Never fails the page.
-local function applyDarken(bb, gamma_value)
+--- Applies the curve (and optional RGB saturation on color screens) to a
+--- freshly decoded sheet, in place. Returns the sheet unchanged (nil for
+--- "nothing happened" so the caller can tell) when the backer cannot run.
+--- Never fails the page.
+local function applyDarken(bb, gamma_value, sat_value)
     if not darkenBuffer then return nil end
-    return darkenBuffer(bb, gamma_value)
+    return darkenBuffer(bb, gamma_value, sat_value)
 end
 
 local function cropTo(bb, box)
@@ -830,7 +844,7 @@ end
 --- screen after this one does, and cutting it there would mean decoding the
 --- whole sheet all over again -- by a wide margin the most expensive thing this
 --- plugin does. A 12.6 Mpx spread costs ~950 ms that way and ~35 ms this way.
-local function renderSlot(data, index, half, rotated, crop_cache, half_crop_cache, stash, predecoded_bb, exact_fit, predecoded_gamma)
+local function renderSlot(data, index, half, rotated, crop_cache, half_crop_cache, stash, predecoded_bb, exact_fit, predecoded_gamma, predecoded_sat)
     -- Where a slow page turn actually goes. Everything here but the decode is
     -- this plugin's own work, and on a measured turn that was 551 ms of
     -- 1180 ms -- nearly half, and the reason the work moved off the decoder.
@@ -861,9 +875,17 @@ local function renderSlot(data, index, half, rotated, crop_cache, half_crop_cach
     local gamma_ms, darken_ok = 0, false
     local cut_ms, crop_ms, keep_ms = 0, 0, 0
     local gamma_value = gammaValue()
+    local sat_value = saturationValue()
+    local bb_kind = bb:getType()
+    local BB_mod = require("ffi/blitbuffer")
+    local is_rgb = (bb_kind == BB_mod.TYPE_BBRGB24 or bb_kind == BB_mod.TYPE_BBRGB32)
+    local eff_sat = is_rgb and sat_value or 1.0
+    local need_tone = (math.abs(gamma_value - DARKEN_DEFAULT) >= 1e-3)
+        or (math.abs(eff_sat - 1.0) >= 1e-3)
     local already_toned = predecoded_bb ~= nil and predecoded_gamma ~= nil
         and math.abs(predecoded_gamma - gamma_value) < 1e-3
-        and bb:getType() == require("ffi/blitbuffer").TYPE_BB8
+        and (not is_rgb or math.abs((predecoded_sat or 1.0) - eff_sat) < 1e-3)
+        and (bb_kind == BB_mod.TYPE_BB8 or is_rgb)
 
     --- Curves one finished buffer, timing it. A missing or failing backend
     --- leaves the page as it is, never fails it.
@@ -881,9 +903,9 @@ local function renderSlot(data, index, half, rotated, crop_cache, half_crop_cach
     --- Every buffer that leaves here carries the curve, the stashed one
     --- included, or the next page turn would show the same sheet both ways.
     local function tone(buffer)
-        if not buffer or gamma_value == DARKEN_DEFAULT or already_toned then return buffer end
+        if not buffer or not need_tone or already_toned then return buffer end
         local gm_started = now()
-        local darkened = applyDarken(buffer, gamma_value)
+        local darkened = applyDarken(buffer, gamma_value, eff_sat)
         gamma_ms = gamma_ms + elapsedMs(gm_started)
         if darkened then
             darken_ok = true
@@ -991,7 +1013,11 @@ local function renderSlot(data, index, half, rotated, crop_cache, half_crop_cach
                     if kept then stash(mine_key, kept, mine_meta) end
                 end
                 if darken_ok then
-                    log("%s: darken %d ms, gamma %.1f", label, gamma_ms, gamma_value)
+                    if eff_sat ~= 1.0 then
+                        log("%s: tone %d ms, gamma %.1f, sat %.1f", label, gamma_ms, gamma_value, eff_sat)
+                    else
+                        log("%s: darken %d ms, gamma %.1f", label, gamma_ms, gamma_value)
+                    end
                 end
                 log("%s: decode %d ms, cut %d ms, crop %d ms, keep %d ms%s", label,
                     decode_ms, cut_ms, crop_ms, keep_ms, fused and " (fused clip)" or "")
@@ -1016,7 +1042,11 @@ local function renderSlot(data, index, half, rotated, crop_cache, half_crop_cach
     bb = fitToDecodeBudget(bb, label)
     bb = tone(bb)
     if darken_ok then
-        log("%s: darken %d ms, gamma %.1f", label, gamma_ms, gamma_value)
+        if eff_sat ~= 1.0 then
+            log("%s: tone %d ms, gamma %.1f, sat %.1f", label, gamma_ms, gamma_value, eff_sat)
+        else
+            log("%s: darken %d ms, gamma %.1f", label, gamma_ms, gamma_value)
+        end
     end
     log("%s: decode %d ms, cut %d ms, crop %d ms, keep %d ms%s", label,
         decode_ms, cut_ms, crop_ms, keep_ms,
@@ -1093,20 +1123,43 @@ end
 --- pixel after the first row lands on the wrong bytes. The gray pair was stood
 --- up on device by the probe; the RGB pairs follow the same layout rule
 --- (stride walked as given) and are being confirmed on device with this build.
-darkenBuffer = function(bb, gamma_value)
+darkenBuffer = function(bb, gamma_value, sat_value)
     if not bb then return nil end
+    local g = tonumber(gamma_value) or DARKEN_DEFAULT
+    local s = tonumber(sat_value) or 1.0
+    local need_g = math.abs(g - DARKEN_DEFAULT) >= 1e-3
+    local need_s = math.abs(s - 1.0) >= 1e-3
+    if not need_g and not need_s then return nil end
     local t = bb:getType()
     if t == pse_blitbuffer.TYPE_BB8 then
+        if not need_g then return nil end
         local ok_p, Perf = pcall(require, "opdsforcomic_perf")
         if ok_p and Perf and Perf.applyGamma8 then
-            local ok_g, res = pcall(Perf.applyGamma8, bb, gamma_value)
+            local ok_g, res = pcall(Perf.applyGamma8, bb, g)
             if ok_g and res then
                 logger.dbg(string.format("opdsforcomic: tone applied, type %s, gamma %.1f, %dx%d (lut)",
-                    tostring(t), gamma_value, bb:getWidth(), bb:getHeight()))
+                    tostring(t), g, bb:getWidth(), bb:getHeight()))
                 return res
             end
         end
+    elseif t == pse_blitbuffer.TYPE_BBRGB24 or t == pse_blitbuffer.TYPE_BBRGB32 then
+        local ok_p, Perf = pcall(require, "opdsforcomic_perf")
+        if ok_p and Perf and Perf.applyToneColorRGB then
+            local bpp = (t == pse_blitbuffer.TYPE_BBRGB32) and 4 or 3
+            local ok_g, res = pcall(Perf.applyToneColorRGB, bb, g, s, bpp)
+            if ok_g and res then
+                OPDSPSE._last_tone = { ok = true, g = g, s = s, bpp = bpp }
+                logger.dbg(string.format("opdsforcomic: tone applied, type %s, gamma %.1f, sat %.1f, %dx%d (lut-rgb)",
+                    tostring(t), g, s, bb:getWidth(), bb:getHeight()))
+                return res
+            else
+                OPDSPSE._last_tone = { ok = false, g = g, s = s, bpp = bpp, err = tostring(res) }
+                logger.warn(string.format("opdsforcomic: applyToneColorRGB failed (ok=%s, type=%s, %dx%d, stride=%s): %s",
+                    tostring(ok_g), tostring(t), bb:getWidth(), bb:getHeight(), tostring(bb.stride), tostring(res)))
+            end
+        end
     end
+    if not need_g then return nil end
     local ctx = pseGammaContext()
     if not ctx then return nil end
     local colorspace, alpha
@@ -1247,13 +1300,18 @@ end
 -- Both decoded caches share a byte budget; full-size RGB scans can be much
 -- larger than the usual pages. The viewer always owns a separate copy.
 function OPDSPSE:trimStash(halves, pages, on_evict)
+    local max_total = STASH_TOTAL_MAX_BYTES
+    local ok_p, Perf = pcall(require, "opdsforcomic_perf")
+    if ok_p and Perf and Perf.budgets then
+        max_total = Perf.budgets().stash_total_max or max_total
+    end
     local total = 0
     for _, list in ipairs({ halves, pages }) do
         for _, entry in ipairs(list) do
             total = total + entry.bb.stride * entry.bb.h
         end
     end
-    while total > STASH_TOTAL_MAX_BYTES do
+    while total > max_total do
         local half, page = halves[#halves], pages[#pages]
         local list = halves
         if not half or (page and page.used < half.used) then list = pages end
@@ -1382,10 +1440,12 @@ function OPDSPSE:attachPanelZoom(viewer)
 end
 
 function OPDSPSE:createPredecoder()
+    local b = require("opdsforcomic_perf").budgets()
     return require("opdsforcomic_predecode"):new{
         now = now,
         timeout = 25,
-        max_bytes = 10 * 1024 * 1024,
+        max_bytes = b.predecode_max_bytes,
+        ready_max_bytes = b.predecode_ready_max,
     }
 end
 
@@ -1460,7 +1520,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     -- breaker's own line ("N failures in 60 s") is the other place a
     -- log says which of the two it came from. The label stays "perf-fixes" so
     -- the tooling that slices on it keeps working.
-    log("opening stream: %d pages [perf-fixes 0.1.10]", count)
+    log("opening stream: %d pages [perf-fixes 0.1.11]", count)
 
     -- Raw image bytes, keyed by 0-based page index (ImageViewer page numbers
     -- are 1-based, so index == key - 1, as elsewhere in this file).
@@ -1602,12 +1662,18 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     --- `keep` newest entries per list survive, which the pre-emptive release
     --- below uses to hold on to the page it just rendered. Not rebinding the
     --- lists to fresh tables, so the keeps can stay where they are.
-    -- Multi-slot LRU of fit-to-screen pre-scaled BlitBuffers (6 slots, <= 16 MiB,
-    -- matching STASH_DEPTH = 6) so forward turns (prewarmed), 3-5 page back-and-forth
-    -- bounces, and toolbar show/hide redraws skip scaling on the UI critical path.
+    -- Multi-slot LRU of fit-to-screen pre-scaled BlitBuffers (6 slots; <= 16 MiB
+    -- on monochrome 512 MB readers, <= 48 MiB / 10 MiB per entry on 1 GB color
+    -- readers like Kobo Libra Colour so 6.4-8.5 MB RGB24/32 pages stay cached).
     local PRESCALED_MAX_SLOTS = 6
     local PRESCALED_MAX_BYTES = 16 * 1024 * 1024
     local PRESCALED_ENTRY_MAX = 4 * 1024 * 1024
+    do
+        local b = Perf.budgets()
+        PRESCALED_MAX_SLOTS = b.prescaled_max_slots or PRESCALED_MAX_SLOTS
+        PRESCALED_MAX_BYTES = b.prescaled_max_bytes or PRESCALED_MAX_BYTES
+        PRESCALED_ENTRY_MAX = b.prescaled_entry_max or PRESCALED_ENTRY_MAX
+    end
     local prescaled_cache = {}
     local prescaled_bytes = 0
     local function cancelPendingPrescale(bb_filter)
@@ -2394,10 +2460,22 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         return data, data and "net" or nil, fetch_err
     end
 
-    -- Offload gamma LUT into the background Predecode child only when Auto-Crop
-    -- is disabled (Auto-Crop must sample raw untoned margins before darkening).
+    -- Offload gamma LUT + color saturation into the background Predecode child
+    -- only when Auto-Crop is disabled (Auto-Crop must sample raw untoned margins).
+    -- Local helper reads Device via require() to avoid adding streamPages upvalues.
+    local function satValue()
+        local d = require("device")
+        if not (d and d.hasColorScreen and d:hasColorScreen()) then return 1.0 end
+        local v = G_reader_settings:readSetting("opdsforcomic_saturation", 1.0)
+        if type(v) ~= "number" or v < 1.0 then return 1.0 end
+        if v > 2.5 then return 2.5 end
+        return math.floor(v * 10 + 0.5) / 10
+    end
     local function predecodeGamma()
         return G_reader_settings:isTrue(AUTOCROP_KEY) and DARKEN_DEFAULT or gammaValue()
+    end
+    local function predecodeSat()
+        return G_reader_settings:isTrue(AUTOCROP_KEY) and 1.0 or satValue()
     end
 
     local function renderPageData(data, index, half, rotated)
@@ -2446,20 +2524,21 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
             and viewer and viewer.width and viewer.img_container_h
             and viewer.width > 0 and viewer.img_container_h > 0)
             and { w = viewer.width, h = viewer.img_container_h } or nil
-        local pre_bb, pre_gamma = predecoder:take(index, want_split, log, predecodeGamma())
+        local pre_bb, pre_gamma, pre_sat = predecoder:take(index, want_split, log, predecodeGamma(), predecodeSat())
         if not pre_bb then
             local mem = Perf.memoryStatus()
-            local under_pressure = (mem and (mem.avail_kb < 160 * 1024 or mem.rss_kb > 140 * 1024))
+            local rss_lim = Perf.budgets().reclaim_rss_kb
+            local under_pressure = (mem and (mem.avail_kb < 160 * 1024 or mem.rss_kb > rss_lim))
                 or #data > 6 * 1024 * 1024
             if (not mem and Image.isLarge(data)) or under_pressure then
                 reclaim(false, under_pressure)
             end
         end
         local function attempt()
-            local supplied, supplied_gamma = pre_bb, pre_gamma
-            pre_bb, pre_gamma = nil, nil
+            local supplied, supplied_gamma, supplied_sat = pre_bb, pre_gamma, pre_sat
+            pre_bb, pre_gamma, pre_sat = nil, nil, nil
             local ok, bb, spread, failure = pcall(renderSlot, data, index, half, rotated,
-                crop_cache, half_crop_cache, stashHalf, supplied, exact_fit, supplied_gamma)
+                crop_cache, half_crop_cache, stashHalf, supplied, exact_fit, supplied_gamma, supplied_sat)
             if ok then return bb, spread, failure end
             if supplied then pcall(supplied.free, supplied) end
             local kind, detail = Image.errorKind(bb)
@@ -2642,6 +2721,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
             local prep_ms = elapsedMs(started)
             prefetch_state.page_stats = {
                 src = src, w = bbs[1]:getWidth(), h = bbs[1]:getHeight(),
+                bb_type = bbs[1]:getType(),
                 source = source or "mem", prep_ms = prep_ms,
                 display_ms = nil, prescaled = false, scaled = false,
             }
@@ -2693,6 +2773,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         local prep_ms = elapsedMs(started)
         prefetch_state.page_stats = {
             src = displayed_source, w = composite:getWidth(), h = composite:getHeight(),
+            bb_type = composite:getType(),
             source = source or "mem", prep_ms = prep_ms,
             display_ms = nil, prescaled = false, scaled = false,
         }
@@ -2934,6 +3015,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     -- rectangle alignment constraint.
     viewer.onFullRefresh = function(self)
         log("remote refresh: FullRefresh -> flashing")
+        if prefetch_state then prefetch_state.color_turns = 0 end
         self.dithered = true
         UIManager:setDirty(nil, "full", nil, true)
         -- Consumed like the rotate handler. DeviceListener does the same two
@@ -2972,10 +3054,145 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     local Device = require("device")
     local orig_update = viewer.update
     local orig_has_kaleido_wfm = Device.hasKaleidoWfm
+    local function colorRefreshMode()
+        local m = G_reader_settings:readSetting("opdsforcomic_color_refresh")
+        if m == "regal" or m == "5p" or m == "3p" or m == "full" then return m end
+        return "regal"
+    end
+    -- Decouples GLR16 from GLRC16 for a single repaint on MTK Kaleido 3 devices:
+    -- keeping dither=true preserves hardware 4-bit Floyd-Steinberg dithering
+    -- (HWTCON_FLAG_USE_DITHERING_Y8_Y4_S) and hardware CFA_EINK_G2 post-processing,
+    -- while steering waveform_color_reagl -> waveform_reagl (GLR16) eliminates the
+    -- two-stage GLRC16 color-exposure fade. Restored immediately in afterPaint()
+    -- and unconditionally in onCloseWidget().
+    local function restoreColorReagl()
+        if prefetch_state.orig_color_reagl ~= nil then
+            Screen.waveform_color_reagl = prefetch_state.orig_color_reagl
+            prefetch_state.orig_color_reagl = nil
+        end
+        if prefetch_state.orig_after_paint ~= nil then
+            Screen.afterPaint = prefetch_state.orig_after_paint
+            prefetch_state.orig_after_paint = nil
+        end
+    end
+    local function armGlr16DitheredOnce()
+        if type(Screen.waveform_color_reagl) ~= "number"
+            or type(Screen.waveform_reagl) ~= "number" then
+            return false
+        end
+        if prefetch_state.orig_color_reagl == nil then
+            prefetch_state.orig_color_reagl = Screen.waveform_color_reagl
+        end
+        Screen.waveform_color_reagl = Screen.waveform_reagl
+        if prefetch_state.orig_after_paint == nil then
+            local orig_ap = Screen.afterPaint
+            prefetch_state.orig_after_paint = orig_ap
+            Screen.afterPaint = function(fb, ...)
+                restoreColorReagl()
+                if orig_ap then return orig_ap(fb, ...) end
+            end
+        end
+        return true
+    end
     viewer.update = function(this, ...)
         if pending_slot then
             this._images_list_cur = pending_slot
             pending_slot = nil
+        end
+        if Device:hasColorScreen() then
+            -- Kaleido 3 (e.g. Kobo Libra Colour) refresh modes:
+            --   "regal": GLR16 anti-ghosting WITH hardware dithering + CFA_EINK_G2,
+            --            without GLRC16 two-stage color-exposure fade (default)
+            --   "5p"   : fast AUTO partial + clean GCC16 full clear every 5 turns
+            --   "3p"   : fast AUTO partial + clean GCC16 full clear every 3 turns
+            --   "full" : clean GCC16 full clear on every turn (toolbar stays "ui")
+            local mode = colorRefreshMode()
+            local first_open = (prefetch_state.last_painted_slot == nil)
+            local is_turn = (not first_open and this._images_list_cur ~= prefetch_state.last_painted_slot)
+            local forced_repaint = prefetch_state.force_color_repaint
+            if forced_repaint then prefetch_state.force_color_repaint = nil end
+            prefetch_state.last_painted_slot = this._images_list_cur
+
+            local want_full = false
+            if mode == "full" then
+                want_full = is_turn or first_open or forced_repaint
+            elseif mode == "3p" or mode == "5p" then
+                local period = (mode == "5p") and 5 or 3
+                if first_open or forced_repaint then
+                    prefetch_state.color_turns = 0
+                    want_full = true
+                elseif is_turn then
+                    prefetch_state.color_turns = (prefetch_state.color_turns or 0) + 1
+                    if prefetch_state.color_turns >= period then
+                        prefetch_state.color_turns = 0
+                        want_full = true
+                    end
+                end
+            elseif mode == "regal" then
+                if is_turn and UIManager.FULL_REFRESH_COUNT and UIManager.FULL_REFRESH_COUNT > 0 then
+                    prefetch_state.color_turns = (prefetch_state.color_turns or 0) + 1
+                    if prefetch_state.color_turns >= UIManager.FULL_REFRESH_COUNT then
+                        prefetch_state.color_turns = 0
+                        want_full = true
+                    end
+                end
+            end
+
+            if want_full then
+                restoreColorReagl()
+                local orig_set_dirty = UIManager.setDirty
+                UIManager.setDirty = function(mgr, widget, refresh_arg, region, dither)
+                    if widget == this and type(refresh_arg) == "function" then
+                        local orig_fn = refresh_arg
+                        refresh_arg = function()
+                            local _, reg, dith = orig_fn()
+                            return "full", reg, dith
+                        end
+                    end
+                    return orig_set_dirty(mgr, widget, refresh_arg, region, dither)
+                end
+                local ok, err = pcall(orig_update, this, ...)
+                UIManager.setDirty = orig_set_dirty
+                if not ok then error(err, 0) end
+                return
+            end
+
+            if mode == "regal" and (is_turn or first_open or forced_repaint) then
+                if armGlr16DitheredOnce() then
+                    -- Keep dither=true so hardware Floyd-Steinberg dithering and
+                    -- CFA_EINK_G2 stay active while GLR16 avoids GLRC16 fade.
+                    local ok, err = pcall(orig_update, this, ...)
+                    if not ok then
+                        restoreColorReagl()
+                        error(err, 0)
+                    end
+                    return
+                end
+                local orig_set_dirty = UIManager.setDirty
+                UIManager.setDirty = function(mgr, widget, refresh_arg, region, dither)
+                    if widget == this and type(refresh_arg) == "function" then
+                        local orig_fn = refresh_arg
+                        refresh_arg = function()
+                            local _, reg = orig_fn()
+                            return "partial", reg, false
+                        end
+                    end
+                    return orig_set_dirty(mgr, widget, refresh_arg, region, dither)
+                end
+                local ok, err = pcall(orig_update, this, ...)
+                UIManager.setDirty = orig_set_dirty
+                this.dithered = false
+                if not ok then error(err, 0) end
+                return
+            end
+
+            -- Fast non-flashing "ui" (HWTCON_WAVEFORM_MODE_AUTO partial).
+            restoreColorReagl()
+            Device.hasKaleidoWfm = function() return false end
+            local ok, err = pcall(orig_update, this, ...)
+            Device.hasKaleidoWfm = orig_has_kaleido_wfm
+            if not ok then error(err, 0) end
+            return
         end
         Device.hasKaleidoWfm = function() return true end
         -- Restore before re-raising: the override must not outlive the call
@@ -3153,6 +3370,13 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
             set("opt_invert_tap", G_reader_settings:isTrue(INVERT_TAP_KEY))
             set("opt_panel_zoom", Panel.isEnabled())
             set("opt_panel_autorotate", Panel.isEnabled() and Panel.isAutoRotate())
+            if Device:hasColorScreen() then
+                local cm = colorRefreshMode()
+                set("color_wfm_regal", cm == "regal")
+                set("color_wfm_5p", cm == "5p")
+                set("color_wfm_3p", cm == "3p")
+                set("color_wfm_full", cm == "full")
+            end
         end
         local function clearInvert()
             if G_reader_settings:isTrue(INVERT_KEY) then
@@ -3178,15 +3402,10 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
             syncDisplayButtons()
             UIManager:setDirty(dialog, "ui")
         end
-        dialog = ButtonDialog:new{
-            title = L("Display", "显示方式"),
-            title_align = "center",
-            width_factor = 0.78,
-            use_info_style = false,
-            buttons = {
+        local display_rows = {
+            {
                 {
-                    {
-                        id = "dir_90ccw",
+                    id = "dir_90ccw",
                         icon = "rotation.P.90CCW",
                         no_vertical_sep = true,
                         callback = function() setSideways(true) end,
@@ -3377,17 +3596,71 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                         end,
                     },
                 },
-                {},
+        }
+        if Device:hasColorScreen() then
+            display_rows[#display_rows + 1] = {
                 {
-                    {
-                        icon = "close",
-                        no_vertical_sep = true,
-                        callback = function()
-                            UIManager:close(dialog)
-                        end,
-                    },
+                    id = "color_wfm_regal",
+                    text = L("\u{f021} Regal", "\u{f021} 均衡"),
+                    no_vertical_sep = true,
+                    callback = function()
+                        G_reader_settings:saveSetting("opdsforcomic_color_refresh", "regal")
+                        prefetch_state.color_turns = 0
+                        syncDisplayButtons()
+                        UIManager:setDirty(dialog, "ui")
+                    end,
                 },
+                {
+                    id = "color_wfm_5p",
+                    text = L("\u{f021} 5p", "\u{f021} 5页"),
+                    no_vertical_sep = true,
+                    callback = function()
+                        G_reader_settings:saveSetting("opdsforcomic_color_refresh", "5p")
+                        prefetch_state.color_turns = 0
+                        syncDisplayButtons()
+                        UIManager:setDirty(dialog, "ui")
+                    end,
+                },
+                {
+                    id = "color_wfm_3p",
+                    text = L("\u{f021} 3p", "\u{f021} 3页"),
+                    no_vertical_sep = true,
+                    callback = function()
+                        G_reader_settings:saveSetting("opdsforcomic_color_refresh", "3p")
+                        prefetch_state.color_turns = 0
+                        syncDisplayButtons()
+                        UIManager:setDirty(dialog, "ui")
+                    end,
+                },
+                {
+                    id = "color_wfm_full",
+                    text = L("\u{f021} 1p", "\u{f021} 每页"),
+                    no_vertical_sep = true,
+                    callback = function()
+                        G_reader_settings:saveSetting("opdsforcomic_color_refresh", "full")
+                        prefetch_state.color_turns = 0
+                        syncDisplayButtons()
+                        UIManager:setDirty(dialog, "ui")
+                    end,
+                },
+            }
+        end
+        display_rows[#display_rows + 1] = {}
+        display_rows[#display_rows + 1] = {
+            {
+                icon = "close",
+                no_vertical_sep = true,
+                callback = function()
+                    UIManager:close(dialog)
+                end,
             },
+        }
+        dialog = ButtonDialog:new{
+            title = L("Display", "显示方式"),
+            title_align = "center",
+            width_factor = 0.78,
+            use_info_style = false,
+            buttons = display_rows,
         }
         syncDisplayButtons()
         UIManager:show(dialog)
@@ -3459,7 +3732,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
             local data = cache[next_idx]
             if not data then return end
             local want_split = splitOn() and not rotated and next_half ~= nil
-            local pre_ok, pre_state = predecoder:matches(next_idx, want_split, predecodeGamma())
+            local pre_ok, pre_state = predecoder:matches(next_idx, want_split, predecodeGamma(), predecodeSat())
             local Image = require("opdsforcomic_image")
             local should_pre = (Image.shouldPredecode or Image.isLarge)(data)
             if should_pre and not predecoder.disabled and pre_state ~= "ready" then
@@ -3599,12 +3872,13 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         end
         predecode_deferrals = 0
         local mem = Perf.memoryStatus()
-        if mem and (mem.avail_kb < 140 * 1024 or mem.rss_kb > 165 * 1024) then
-            if mem.rss_kb > 165 * 1024 then
+        local pd_rss = Perf.budgets().predecode_rss_kb
+        if mem and (mem.avail_kb < 140 * 1024 or mem.rss_kb > pd_rss) then
+            if mem.rss_kb > pd_rss then
                 collectgarbage("collect")
                 mem = Perf.memoryStatus()
             end
-            if mem and (mem.avail_kb < 140 * 1024 or mem.rss_kb > 165 * 1024) then
+            if mem and (mem.avail_kb < 140 * 1024 or mem.rss_kb > pd_rss) then
                 log("predecode: skipped under memory pressure (avail %d MB, rss %d MB)",
                     math.floor(mem.avail_kb / 1024), math.floor(mem.rss_kb / 1024))
                 return
@@ -3671,7 +3945,8 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                         if offset <= 1 then return end
                     else
                         local want_gamma = predecodeGamma()
-                        local matched, mstate = predecoder:matches(next_index, want_split, want_gamma)
+                        local want_sat = predecodeSat()
+                        local matched, mstate = predecoder:matches(next_index, want_split, want_gamma, want_sat)
                         if matched then
                             if mstate == "inflight" then return end
                             -- Already decoded in the 2-slot predecoder cache; keep
@@ -3691,7 +3966,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                                     kind = tostring(reason or "decode"),
                                     retry_at = now() + 10,
                                 }
-                            end, exact_fit, want_gamma)
+                            end, exact_fit, want_gamma, want_sat)
                             return
                         end
                     end
@@ -3830,12 +4105,13 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
             return
         end
         local mem = Perf.memoryStatus()
-        if mem and (mem.avail_kb < 110 * 1024 or mem.rss_kb > 175 * 1024) then
-            if mem.rss_kb > 175 * 1024 then
+        local pf_rss = Perf.budgets().prefetch_rss_kb
+        if mem and (mem.avail_kb < 110 * 1024 or mem.rss_kb > pf_rss) then
+            if mem.rss_kb > pf_rss then
                 collectgarbage("collect")
                 mem = Perf.memoryStatus()
             end
-            if mem and (mem.avail_kb < 110 * 1024 or mem.rss_kb > 175 * 1024) then
+            if mem and (mem.avail_kb < 110 * 1024 or mem.rss_kb > pf_rss) then
                 log("prefetch: paused under memory pressure (avail %d MB, rss %d MB)",
                     math.floor(mem.avail_kb / 1024), math.floor(mem.rss_kb / 1024))
                 schedulePrefetch(2)
@@ -3923,7 +4199,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         local lane = idleLane()
         if not lane then return end
         local mem = Perf.memoryStatus()
-        if mem and (mem.avail_kb < 120 * 1024 or mem.rss_kb > 170 * 1024) then return end
+        if mem and (mem.avail_kb < 120 * 1024 or mem.rss_kb > Perf.budgets().kickoff_rss_kb) then return end
         if not require("ui/network/manager"):isConnected() then return end
         local est = (prefetch_state.known_sizes and prefetch_state.known_sizes[target]) or (2 * 1024 * 1024)
         local base = target - prefetch_state.direction
@@ -4035,6 +4311,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
     local orig_on_close_widget = viewer.onCloseWidget
     viewer.onCloseWidget = function(this, ...)
         closed = true
+        restoreColorReagl()
         worker:close()
         prefetch_lane_b:close()
         predecoder:close()
@@ -4166,6 +4443,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                         viewer:update()
                     end,
                     hold_callback = function()
+                        prefetch_state.color_turns = 0
                         viewer.dithered = true
                         UIManager:setDirty(nil, "full", nil, true)
                     end,
@@ -4224,6 +4502,60 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                     icon = "appbar.contrast",
                     no_vertical_sep = true,
                     callback = function()
+                        -- Color screens combine Tone (gamma) and Color Saturation (k)
+                        -- side-by-side in one native DoubleSpinWidget so readers can
+                        -- boost Kaleido 3 vibrancy in 0.1 steps from 1.0 without adding
+                        -- a toolbar button. Monochrome screens keep the original SpinWidget.
+                        if Device:hasColorScreen() then
+                            local DoubleSpinWidget = require("ui/widget/doublespinwidget")
+                            local before_g = gammaValue()
+                            local before_s = satValue()
+                            local function round1(v, lo, hi, def)
+                                local n = tonumber(v) or def
+                                n = math.floor(n * 10 + 0.5) / 10
+                                if n < lo then n = lo elseif n > hi then n = hi end
+                                return n
+                            end
+                            UIManager:show(DoubleSpinWidget:new{
+                                title_text = L("Tone & Color", "明暗与色彩"),
+                                left_text = L("Tone", "明暗"),
+                                left_value = before_g,
+                                left_min = 0.5,
+                                left_max = 10.0,
+                                left_step = 0.1,
+                                left_hold_step = 1.0,
+                                left_precision = "%.1f",
+                                right_text = L("Saturation", "饱和度"),
+                                right_value = before_s,
+                                right_min = 1.0,
+                                right_max = 2.5,
+                                right_step = 0.1,
+                                right_hold_step = 0.5,
+                                right_precision = "%.1f",
+                                extra_text = "\u{f021} 1.0 / 1.0",
+                                extra_callback = function()
+                                    G_reader_settings:saveSetting(DARKEN_KEY, DARKEN_DEFAULT)
+                                    G_reader_settings:saveSetting("opdsforcomic_saturation", 1.0)
+                                end,
+                                callback = function(left_val, right_val)
+                                    G_reader_settings:saveSetting(DARKEN_KEY, round1(left_val, 0.5, 10.0, DARKEN_DEFAULT))
+                                    G_reader_settings:saveSetting("opdsforcomic_saturation", round1(right_val, 1.0, 2.5, 1.0))
+                                end,
+                                close_callback = function()
+                                    local after_g = gammaValue()
+                                    local after_s = satValue()
+                                    log("tone: gamma %.1f, sat %.1f", after_g, after_s)
+                                    if math.abs(after_g - before_g) < 1e-3 and math.abs(after_s - before_s) < 1e-3 then
+                                        return
+                                    end
+                                    dropStash()
+                                    predecoder:dropAll()
+                                    prefetch_state.force_color_repaint = true
+                                    reloadCurrentPage("darken")
+                                end,
+                            })
+                            return
+                        end
                         -- Re-renders the current page on close only, not per
                         -- tick: a tick is a ~1.3 s decode-and-crop, far too slow
                         -- to sit inside the widget's feedback loop. The number
@@ -4317,7 +4649,7 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
         set("scale", not viewer._scale_to_fit)
         set("rotate", viewer.rotated and true or false)
         set("crop", G_reader_settings:isTrue(AUTOCROP_KEY))
-        set("darken", gammaValue() ~= DARKEN_DEFAULT)
+        set("darken", gammaValue() ~= DARKEN_DEFAULT or satValue() ~= 1.0)
     end
     syncToolbarState()
 
@@ -4351,9 +4683,18 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                     or st.source == "disk" and L("Disk cache", "磁盘缓存")
                     or st.source == "net" and L("Network fetch", "网络拉取")
                     or L("Memory raw", "内存原图解码")
+                local fmt_tag = ""
+                if Device:hasColorScreen() and st.bb_type ~= nil then
+                    local BB_mod = require("ffi/blitbuffer")
+                    local fn = st.bb_type == BB_mod.TYPE_BBRGB24 and "RGB24"
+                        or st.bb_type == BB_mod.TYPE_BBRGB32 and "RGB32"
+                        or st.bb_type == BB_mod.TYPE_BB8 and "BB8"
+                        or ("T" .. tostring(st.bb_type))
+                    fmt_tag = " (" .. fn .. ")"
+                end
                 lines[#lines + 1] = L(
-                    string.format("Size: %d x %d", st.w or 0, st.h or 0),
-                    string.format("分辨率：%d × %d", st.w or 0, st.h or 0))
+                    string.format("Size: %d x %d%s", st.w or 0, st.h or 0, fmt_tag),
+                    string.format("分辨率：%d × %d%s", st.w or 0, st.h or 0, fmt_tag))
                 lines[#lines + 1] = L(
                     string.format("Load: %s (%s)", src_label, fmtMs(st.prep_ms)),
                     string.format("加载：%s（%s）", src_label, fmtMs(st.prep_ms)))
@@ -4378,6 +4719,30 @@ function OPDSPSE:streamPages(remote_url, count, continue, username, password, la
                         math.floor(mem.rss_kb / 1024), math.floor(mem.avail_kb / 1024)),
                     string.format("内存：已用 %d MB / 可用 %d MB",
                         math.floor(mem.rss_kb / 1024), math.floor(mem.avail_kb / 1024)))
+            end
+            if Device:hasColorScreen() then
+                local cm = colorRefreshMode()
+                local regal_tag = (type(Screen.waveform_color_reagl) == "number"
+                    and type(Screen.waveform_reagl) == "number")
+                    and ((Screen.CFA_PROCESSING_FLAG and Screen.CFA_PROCESSING_FLAG ~= 0)
+                        and L("Regal (GLR16+Dither+G2)", "均衡 (GLR16+抖动+G2)")
+                        or L("Regal (GLR16+Dither)", "均衡 (GLR16+抖动)"))
+                    or L("Regal (GLR16)", "均衡 (GLR16)")
+                local cm_label = cm == "full" and L("Every page (GCC16)", "每页全刷 (GCC16)")
+                    or cm == "regal" and regal_tag
+                    or cm == "5p" and L("Every 5p (AUTO+GCC16)", "每5页全刷 (AUTO+GCC16)")
+                    or L("Every 3p (AUTO+GCC16)", "每3页全刷 (AUTO+GCC16)")
+                local sv = satValue()
+                local sat_suffix = ""
+                if sv ~= 1.0 then
+                    local lt = self._last_tone
+                    local tag = (lt and lt.ok == false) and " (!)" or ""
+                    sat_suffix = L(string.format(" | Sat %.1fx%s", sv, tag),
+                        string.format(" · 饱和度 %.1f×%s", sv, tag))
+                end
+                lines[#lines + 1] = L(
+                    "Color: " .. cm_label .. sat_suffix,
+                    "彩屏：" .. cm_label .. sat_suffix)
             end
             return table.concat(lines, "\n")
         end

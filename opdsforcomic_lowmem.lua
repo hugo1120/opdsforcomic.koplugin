@@ -801,6 +801,27 @@ function Lowmem.cmykToGray(src_ptr, w, h, dst_bb)
     end
 end
 
+--- Converts a decoded 4-byte Adobe/libjpeg-turbo CMYK buffer (0=no ink=white,
+--- 255=full ink=black) to 24-bit RGB (TYPE_BBRGB24) in place onto `dst_bb`.
+function Lowmem.cmykToRGB(src_ptr, w, h, dst_bb)
+    local ffi = require("ffi")
+    local dst_base = ffi.cast("uint8_t*", dst_bb.data)
+    local dstride = tonumber(dst_bb.stride)
+    local sstride = w * 4
+    for y = 0, h - 1 do
+        local srow = src_ptr + y * sstride
+        local drow = dst_base + y * dstride
+        for x = 0, w - 1 do
+            local i = x * 4
+            local o = x * 3
+            local ik = 255 - srow[i + 3]
+            drow[o]     = math.floor(((255 - srow[i])     * ik + 127) / 255)
+            drow[o + 1] = math.floor(((255 - srow[i + 1]) * ik + 127) / 255)
+            drow[o + 2] = math.floor(((255 - srow[i + 2]) * ik + 127) / 255)
+        end
+    end
+end
+
 -- Decides whether a progressive JPEG (SOF2) should use early-stop DC streaming
 -- (~1-2 MB download, 1/8 native-resolution preview) instead of downloading all
 -- 15-25 MB of AC scans that exceed safe progressive DCT memory anyway.
@@ -2050,7 +2071,7 @@ function Lowmem.decodeProgressiveJpegDC(data, cs, log)
     return output
 end
 
-function Lowmem.decodeJPEG(data, log)
+function Lowmem.decodeJPEG(data, log, want_color)
     local loaded, api = pcall(jpegBackend)
     if not loaded then return nil, "backend", tostring(api) end
     local ffi, C, J, BB = api.ffi, api.C, api.J, api.BB
@@ -2093,10 +2114,9 @@ function Lowmem.decodeJPEG(data, log)
         cs = J.tj3Get(handle, J.TJPARAM_COLORSPACE)
         prog = J.tj3Get(handle, J.TJPARAM_PROGRESSIVE)
         last_cs, last_prog = cs, prog
-        -- Fast path for oversized progressive JPEGs (either early-stopped DC
-        -- previews or full 18-23 MB streams whose DCT coefficient array exceeds
-        -- safe RAM): jump directly to our JIT-compiled 1/8 DC decoder.
-        if prog == 1 then
+        -- Fast path for oversized progressive JPEGs on monochrome readers:
+        -- jump directly to our JIT-compiled 1/8 grayscale DC decoder.
+        if not want_color and prog == 1 then
             local pw, ph, pcomps, coeff_bytes = Lowmem.inspectProgressiveJpeg(data)
             if pcomps and (coeff_bytes > max_mem_mb * 1024 * 1024
                 or Lowmem.shouldEarlyStopProgressive(pw, ph, pcomps)) then
@@ -2119,9 +2139,9 @@ function Lowmem.decodeJPEG(data, log)
             fail("budget", string.format("JPEG dimensions (%dx%d = %.1f Mpx) exceed the low-memory working budget",
                 w, h, (w * h) / 1048576))
         end
-        -- TJCS_CMYK (3) and TJCS_YCCK (4) reject TJPF_GRAY in libjpeg-turbo
-        -- ("Unsupported color conversion request"); decompress to TJPF_CMYK
-        -- into a transient C heap buffer and convert to grayscale.
+        -- TJCS_CMYK (3) and TJCS_YCCK (4) reject TJPF_GRAY/TJPF_RGB in
+        -- libjpeg-turbo; decompress to TJPF_CMYK into a transient C heap buffer
+        -- and convert directly to grayscale or RGB24.
         local is_cmyk = (cs == 3 or cs == 4)
         local is_rgb_cs = (cs == 0)
         local count = ffi.new("int[1]")
@@ -2134,9 +2154,9 @@ function Lowmem.decodeJPEG(data, log)
         -- the viewer fewer pixels than the screen has -- it would then be
         -- upscaled on paint and look worse for a saving that only matters on
         -- the PNG path (JPEG already decodes at 31 Mp/s, PNG is the 3 s one).
-        -- CMYK caps pixels at 6 Mp so the transient 4-byte buffer stays <=24 MiB.
+        -- Color / CMYK cap pixels at 6 Mp so RGB24 stays <= 18 MiB (fits 24 MiB color stash).
         local JPEG_BUDGET = 8 * 1024 * 1024
-        if is_cmyk then JPEG_BUDGET = 6 * 1024 * 1024 end
+        if want_color or is_cmyk then JPEG_BUDGET = 6 * 1024 * 1024 end
         local tw, th
         for i = 0, count[0] - 1 do
             local f = factors[i]
@@ -2148,12 +2168,12 @@ function Lowmem.decodeJPEG(data, log)
         end
         if not best then fail("budget", "JPEG cannot fit the low-memory output budget") end
         checked(J.tj3SetScalingFactor(handle, best))
-        output = BB.new(tw, th, BB.TYPE_BB8)
+        output = BB.new(tw, th, want_color and BB.TYPE_BBRGB24 or BB.TYPE_BB8)
         if not output then fail("memory", "cannot allocate JPEG output buffer") end
         -- TurboJPEG scales while it decompresses, so there is a single block
         -- here rather than separate inflate/resample stages.
         local decode_started = clock()
-        local mode_tag = ""
+        local mode_tag = want_color and " (color DCT)" or ""
         if is_cmyk then
             local tmp_bytes = tw * th * 4
             local has_ram = Perf.hasSystemRam(tmp_bytes + 48 * 1024 * 1024)
@@ -2162,9 +2182,17 @@ function Lowmem.decodeJPEG(data, log)
             if tmp_buf == nil then fail("memory", "cannot allocate CMYK JPEG buffer") end
             local cmyk_ptr = ffi.cast("unsigned char*", tmp_buf)
             checked(J.tj3Decompress8(handle, data, #data, cmyk_ptr, tw * 4, J.TJPF_CMYK))
-            Lowmem.cmykToGray(cmyk_ptr, tw, th, output)
+            if want_color then
+                Lowmem.cmykToRGB(cmyk_ptr, tw, th, output)
+                mode_tag = " (CMYK->RGB)"
+            else
+                Lowmem.cmykToGray(cmyk_ptr, tw, th, output)
+                mode_tag = " (CMYK->gray)"
+            end
             C.free(tmp_buf); tmp_buf = nil
-            mode_tag = " (CMYK->gray)"
+        elseif want_color then
+            checked(J.tj3Decompress8(handle, data, #data, ffi.cast("unsigned char*", output.data),
+                output.stride, J.TJPF_RGB))
         elseif is_rgb_cs then
             local r = J.tj3Decompress8(handle, data, #data, ffi.cast("unsigned char*", output.data),
                 output.stride, J.TJPF_GRAY)

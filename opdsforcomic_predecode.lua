@@ -39,6 +39,19 @@ local function gammaSatisfies(have_gamma, want_gamma)
     return math.abs(hg - 1.0) < 1e-3
 end
 
+-- Combined gamma + saturation match: an exact (gamma, sat) hit skips UI toning
+-- completely; a completely untoned (1.0, 1.0) buffer satisfies any request so
+-- renderSlot can run one fused pass instead of re-decoding. A buffer already
+-- toned with a different gamma or saturation cannot be safely re-toned.
+local function toneSatisfies(have_gamma, want_gamma, have_sat, want_sat)
+    local hg = tonumber(have_gamma) or 1.0
+    local wg = tonumber(want_gamma) or 1.0
+    local hs = tonumber(have_sat) or 1.0
+    local ws = tonumber(want_sat) or 1.0
+    if math.abs(hg - wg) < 1e-3 and math.abs(hs - ws) < 1e-3 then return true end
+    return gammaSatisfies(hg, 1.0) and math.abs(hs - 1.0) < 1e-3
+end
+
 local function ensurePosixCdefs(ffi, C)
     if not pcall(function() return C.prctl end) then
         pcall(ffi.cdef, "int prctl(int option, ...);")
@@ -171,7 +184,7 @@ function Predecode:_syncLegacyReady()
     self.ready = self.ready_list[1]
 end
 
-function Predecode:_storeReady(index, ws, bb, gamma)
+function Predecode:_storeReady(index, ws, bb, gamma, sat)
     local list = self.ready_list
     for i = #list, 1, -1 do
         if list[i].index == index then
@@ -179,7 +192,13 @@ function Predecode:_storeReady(index, ws, bb, gamma)
             table.remove(list, i)
         end
     end
-    table.insert(list, 1, { index = index, want_split = ws, bb = bb, gamma = tonumber(gamma) or 1.0 })
+    table.insert(list, 1, {
+        index = index,
+        want_split = ws,
+        bb = bb,
+        gamma = tonumber(gamma) or 1.0,
+        sat = tonumber(sat) or 1.0,
+    })
     local max_slots = (self.options and self.options.ready_slots) or DEFAULT_READY_SLOTS
     local max_total = (self.options and self.options.ready_max_bytes) or DEFAULT_READY_MAX_BYTES
     local total = 0
@@ -224,21 +243,22 @@ function Predecode.closeAll()
     for inst in pairs(live) do inst:close() end
 end
 
-function Predecode:matches(index, want_split, want_gamma)
+function Predecode:matches(index, want_split, want_gamma, want_sat)
     local ws = want_split and true or false
     local list = self.ready_list
     for i = 1, #list do
         local e = list[i]
-        if e.index == index and splitSatisfies(e.want_split, ws) and gammaSatisfies(e.gamma, want_gamma) then
+        if e.index == index and splitSatisfies(e.want_split, ws)
+            and toneSatisfies(e.gamma, want_gamma, e.sat, want_sat) then
             return true, "ready"
         end
     end
     if self.ready and self.ready.index == index and splitSatisfies(self.ready.want_split, ws)
-        and gammaSatisfies(self.ready.gamma, want_gamma) then
+        and toneSatisfies(self.ready.gamma, want_gamma, self.ready.sat, want_sat) then
         return true, "ready"
     end
     if self.job and self.job.index == index and splitSatisfies(self.job.want_split, ws)
-        and gammaSatisfies(self.job.gamma, want_gamma) then
+        and toneSatisfies(self.job.gamma, want_gamma, self.job.sat, want_sat) then
         return true, "inflight"
     end
     return false
@@ -402,26 +422,27 @@ end
 --- If a background child is ALREADY decoding the requested page, promotes its
 --- CPU priority to 0 and joins it instead of discarding seconds of decode work.
 --- Otherwise cancels any unrelated background child before returning nil.
-function Predecode:take(index, want_split, log, want_gamma)
+function Predecode:take(index, want_split, log, want_gamma, want_sat)
     local ws = want_split and true or false
     local list = self.ready_list
     for i = 1, #list do
         local e = list[i]
-        if e.index == index and splitSatisfies(e.want_split, ws) and gammaSatisfies(e.gamma, want_gamma) then
+        if e.index == index and splitSatisfies(e.want_split, ws)
+            and toneSatisfies(e.gamma, want_gamma, e.sat, want_sat) then
             table.remove(list, i)
             self:_syncLegacyReady()
-            return e.bb, e.gamma or 1.0
+            return e.bb, e.gamma or 1.0, e.sat or 1.0
         end
     end
     if self.ready and self.ready.index == index and splitSatisfies(self.ready.want_split, ws)
-        and gammaSatisfies(self.ready.gamma, want_gamma) then
-        local bb, g = self.ready.bb, self.ready.gamma or 1.0
+        and toneSatisfies(self.ready.gamma, want_gamma, self.ready.sat, want_sat) then
+        local bb, g, s = self.ready.bb, self.ready.gamma or 1.0, self.ready.sat or 1.0
         self.ready = nil
-        return bb, g
+        return bb, g, s
     end
     local job = self.job
     if job and job.index == index and splitSatisfies(job.want_split, ws)
-        and gammaSatisfies(job.gamma, want_gamma) and job.fd then
+        and toneSatisfies(job.gamma, want_gamma, job.sat, want_sat) and job.fd then
         local ffi = require("ffi")
         local C = ffi.C
         local ffiutil = require("ffi/util")
@@ -451,12 +472,13 @@ function Predecode:take(index, want_split, log, want_gamma)
                 local total_ms = math.max(0, math.floor((now() - job.started) * 1000))
                 local decode_ms = job.decode_ms or 0
                 local job_gamma = job.gamma or 1.0
+                local job_sat = job.sat or 1.0
                 self:cancel()
                 if log then
                     log("predecode: page %d joined inflight %dx%d (waited %d ms, decode %d ms, total %d ms)",
                         index, payload:getWidth(), payload:getHeight(), wait_ms, decode_ms, total_ms)
                 end
-                return payload, job_gamma
+                return payload, job_gamma, job_sat
             elseif state == "error" then
                 self:cancel()
                 if log then
@@ -489,7 +511,7 @@ function Predecode:take(index, want_split, log, want_gamma)
     return nil
 end
 
-function Predecode:start(index, data, want_split, log, on_ready, on_error, exact_fit, gamma_value)
+function Predecode:start(index, data, want_split, log, on_ready, on_error, exact_fit, gamma_value, sat_value)
     if self.closed or self.disabled then return false, "closed" end
     if type(data) ~= "string" or #data == 0 then return false, "empty" end
     local Image = require("opdsforcomic_image")
@@ -498,14 +520,15 @@ function Predecode:start(index, data, want_split, log, on_ready, on_error, exact
 
     local ws = want_split and true or false
     local gval = tonumber(gamma_value) or 1.0
-    local same, state = self:matches(index, ws, gval)
+    local sval = tonumber(sat_value) or 1.0
+    local same, state = self:matches(index, ws, gval, sval)
     if same then
         -- Refresh LRU recency when a ready entry is re-requested.
         if state == "ready" then
             local list = self.ready_list
             for i = 2, #list do
                 if list[i].index == index and splitSatisfies(list[i].want_split, ws)
-                    and gammaSatisfies(list[i].gamma, gval) then
+                    and toneSatisfies(list[i].gamma, gval, list[i].sat, sval) then
                     local e = table.remove(list, i)
                     table.insert(list, 1, e)
                     self:_syncLegacyReady()
@@ -581,11 +604,22 @@ function Predecode:start(index, data, want_split, log, on_ready, on_error, exact
                 return
             end
             out = Perf.grayscale(out)
-            -- Apply gamma LUT off the UI thread when requested (autocrop off),
-            -- cutting prewarm UI work from ~50 ms down to ~3 ms.
-            if gval and math.abs(gval - 1.0) >= 1e-3 and out:getType() == BB.TYPE_BB8
-                and Perf.applyGamma8 then
-                Perf.applyGamma8(out, gval)
+            -- Apply gamma LUT + color saturation off the UI thread when
+            -- requested (autocrop off), cutting prewarm UI work down to ~1-3 ms
+            -- on both monochrome (TYPE_BB8) and color (TYPE_BBRGB24/32) readers.
+            local need_g = gval and math.abs(gval - 1.0) >= 1e-3
+            local need_s = sval and math.abs(sval - 1.0) >= 1e-3
+            if need_g or need_s then
+                local kind = out:getType()
+                if kind == BB.TYPE_BB8 and need_g and Perf.applyGamma8 then
+                    Perf.applyGamma8(out, gval)
+                elseif (kind == BB.TYPE_BBRGB24 or kind == BB.TYPE_BBRGB32) then
+                    if Perf.applyToneColorRGB then
+                        Perf.applyToneColorRGB(out, gval, sval, kind == BB.TYPE_BBRGB32 and 4 or 3)
+                    elseif need_g and Perf.applyGammaRGB then
+                        Perf.applyGammaRGB(out, gval, kind == BB.TYPE_BBRGB32 and 4 or 3)
+                    end
+                end
             end
             bb = out
         end)
@@ -640,6 +674,7 @@ function Predecode:start(index, data, want_split, log, on_ready, on_error, exact
         index = index,
         want_split = ws,
         gamma = gval,
+        sat = sval,
         started = started,
         header = "",
         header_buf = header_buf,
@@ -670,8 +705,9 @@ function Predecode:start(index, data, want_split, log, on_ready, on_error, exact
             local decode_ms = job.decode_ms or 0
             local transfer_ms = math.max(0, total_ms - decode_ms)
             local job_gamma = job.gamma or 1.0
+            local job_sat = job.sat or 1.0
             self:cancel()
-            self:_storeReady(index, ws, payload, job_gamma)
+            self:_storeReady(index, ws, payload, job_gamma, job_sat)
             if log then
                 log("predecode: page %d ready %dx%d (decode %d ms, transfer %d ms, total %d ms)",
                     index, payload:getWidth(), payload:getHeight(),

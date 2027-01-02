@@ -180,6 +180,36 @@ function Image.decodeMupdf(data, log)
     return output
 end
 
+local function downscaleToPanelBudget(output, is_split, exact_fit, log, label)
+    if not output then return output end
+    local ok_lm, Lowmem = pcall(require, "opdsforcomic_lowmem")
+    local ok_pf, Perf = pcall(require, "opdsforcomic_perf")
+    if not ok_lm or not Lowmem or not ok_pf or not Perf or not Perf.scaleBlitBufferFast then
+        return output
+    end
+    local vw, vh = output:getWidth(), output:getHeight()
+    local is_spread = is_split and vw > vh * 1.15
+    local budget = is_spread and (Lowmem.OUTPUT_BYTES * 2) or Lowmem.OUTPUT_BYTES
+    if vw * vh <= budget then return output end
+    local tw, th
+    if exact_fit and exact_fit.w and exact_fit.h then
+        tw, th = Lowmem.exactFitTarget(vw, vh, is_spread, exact_fit.w, exact_fit.h, budget)
+    else
+        tw, th = Lowmem.targetSize(vw, vh, 1, budget)
+    end
+    if tw >= vw and th >= vh then return output end
+    local scaled = Perf.scaleBlitBufferFast(output, tw, th)
+    if scaled and scaled ~= output then
+        output:free()
+        if log then
+            log("lowmem: %s %dx%d -> %dx%d, %d px of %d budget",
+                label or "image", vw, vh, tw, th, tw * th, budget)
+        end
+        return scaled
+    end
+    return output
+end
+
 function Image.decode(data, log, is_split, exact_fit)
     local jpeg = data:byte(1) == 255 and data:byte(2) == 216
     local webp = data:sub(1, 4) == "RIFF" and data:sub(9, 12) == "WEBP"
@@ -193,6 +223,12 @@ function Image.decode(data, log, is_split, exact_fit)
         elseif jpeg then
             return Lowmem.decodeJPEG(data, log)
         end
+    elseif jpeg and not mono and Image.isLarge(data) then
+        -- On color e-readers (e.g. Kobo Libra Colour), oversized JPEGs (>8 Mpx)
+        -- use TurboJPEG native 1/2 or 1/4 color DCT scaling (full RGB24, 4-8x
+        -- faster, <=18 MiB so they fit Predecode & stash cleanly).
+        local low_bb, kind, detail = require("opdsforcomic_lowmem").decodeJPEG(data, log, true)
+        if low_bb or kind ~= "backend" then return low_bb, kind, detail end
     end
     if webp then
         local w, h = Image.dimensions(data)
@@ -220,37 +256,12 @@ function Image.decode(data, log, is_split, exact_fit)
             if mono and not has_alpha then
                 output = BB.new(view:getWidth(), view:getHeight(), BB.TYPE_BB8)
                 output:blitFrom(view, 0, 0, 0, 0, view:getWidth(), view:getHeight())
-                -- Downscale oversized monochrome WebPs (> output budget) so they
-                -- fit inside Predecode / stash budgets (<= 10 MiB) just like
-                -- oversized PNG/JPEG pages instead of bypassing every cache.
-                local ok_lm, Lowmem = pcall(require, "opdsforcomic_lowmem")
-                local ok_pf, Perf = pcall(require, "opdsforcomic_perf")
-                if ok_lm and Lowmem and ok_pf and Perf and Perf.scaleBlitBufferFast then
-                    local vw, vh = output:getWidth(), output:getHeight()
-                    local spread_webp = is_split and vw > vh * 1.15
-                    local budget = spread_webp and (Lowmem.OUTPUT_BYTES * 2) or Lowmem.OUTPUT_BYTES
-                    if vw * vh > budget then
-                        local tw, th
-                        if exact_fit and exact_fit.w and exact_fit.h then
-                            tw, th = Lowmem.exactFitTarget(vw, vh, spread_webp, exact_fit.w, exact_fit.h, budget)
-                        else
-                            tw, th = Lowmem.targetSize(vw, vh, 1, budget)
-                        end
-                        if tw < vw or th < vh then
-                            local scaled = Perf.scaleBlitBufferFast(output, tw, th)
-                            if scaled and scaled ~= output then
-                                output:free()
-                                output = scaled
-                                if log then
-                                    log("lowmem: WebP %dx%d -> %dx%d, %d px of %d budget",
-                                        vw, vh, tw, th, tw * th, budget)
-                                end
-                            end
-                        end
-                    end
-                end
+                output = downscaleToPanelBudget(output, is_split, exact_fit, log, "WebP")
             else
                 output = view:copy()
+                if not mono and Image.isLarge(data) then
+                    output = downscaleToPanelBudget(output, is_split, exact_fit, log, "WebP color")
+                end
             end
         end)
         if decoder then pcall(decoder.close, decoder) end
@@ -267,10 +278,8 @@ function Image.decode(data, log, is_split, exact_fit)
         local ok, bb = pcall(RenderImage.renderJpegImageDataWithTurboJpeg, RenderImage, data, #data)
         if ok and bb then return bb end
         if not ok and Image.errorKind(bb) == "memory" then return nil, "memory", tostring(bb) end
-        if mono then
-            local low_bb, kind, detail = require("opdsforcomic_lowmem").decodeJPEG(data, log)
-            if low_bb or kind ~= "backend" then return low_bb, kind, detail end
-        end
+        local low_bb, kind, detail = require("opdsforcomic_lowmem").decodeJPEG(data, log, not mono)
+        if low_bb or kind ~= "backend" then return low_bb, kind, detail end
     elseif header == "GIF8" or header == "RIFF" or header == "<svg" or header == "<?xm" then
         -- Call only the dedicated backend: the generic dispatcher would fall
         -- back to the shared MuPDF renderer and hide allocation failures.
@@ -285,7 +294,11 @@ function Image.decode(data, log, is_split, exact_fit)
         end
         return nil, "decode", "image render failed"
     end
-    return Image.decodeMupdf(data, log)
+    local out, kind, detail = Image.decodeMupdf(data, log)
+    if out and not mono and Image.isLarge(data) then
+        out = downscaleToPanelBudget(out, is_split, exact_fit, log, "color")
+    end
+    return out, kind, detail
 end
 
 return Image
